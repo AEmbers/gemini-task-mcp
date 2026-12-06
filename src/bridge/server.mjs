@@ -141,10 +141,12 @@ function sendJson(res, statusCode, payload, extraHeaders = {}) {
 }
 
 function sendHtml(res, statusCode, html, extraHeaders = {}) {
+  // 注意：Chromium 的 CSP `form-action 'self'` 会连带拦截表单 POST 后的跨源 302 OAuth 回调，
+  // 导致授权点击后跳转至 Google redirect_uri 时被浏览器静默中止，因此这里严禁限制 form-action 为 'self'。
   res.writeHead(statusCode, {
     'content-type': 'text/html; charset=utf-8',
     'cache-control': 'no-store',
-    'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'",
+    'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'; base-uri 'self'; frame-ancestors 'none'",
     'x-frame-options': 'DENY',
     ...extraHeaders,
   });

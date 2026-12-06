@@ -496,6 +496,10 @@ describe('MCP OAuth 2.1 真实 HTTP E2E 全链路闭环测试 (oauth.e2e)', () =
 
     const authGetRes = await fetch(authPageUrl);
     assert.equal(authGetRes.status, 200);
+    // 回归门禁：Chromium 的 CSP `form-action 'self'` 会拦截跨源 OAuth 302 回调，严禁在授权页出现
+    const authCsp = authGetRes.headers.get('content-security-policy') || '';
+    assert.ok(!authCsp.includes("form-action 'self'"), `CSP 严禁包含 form-action 'self'，实际: ${authCsp}`);
+    assert.ok(authCsp.includes("frame-ancestors 'none'"), `CSP 应防点击劫持，实际: ${authCsp}`);
     const html = await authGetRes.text();
     assert.ok(html.includes('Google Gemini Custom MCP'));
     assert.ok(html.includes('允许授权'));
