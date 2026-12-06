@@ -110,19 +110,38 @@ describe('Bridge Streamable HTTP 端到端测试 (bridge.e2e)', () => {
       method: 'tools/list',
     });
     assert.equal(listRes.status, 200);
-    const toolNames = listRes.json.result.tools.map((t) => t.name);
-    for (const expected of [
-      'list_directory',
-      'read_file',
-      'search_files',
-      'git_status',
-      'git_diff',
-      'write_file',
-      'edit_file',
-      'run_command',
-      'report_task_result',
-    ]) {
+    const tools = listRes.json.result.tools;
+    const toolNames = tools.map((t) => t.name);
+    const readOnlyTools = ['list_directory', 'read_file', 'search_files', 'git_status', 'git_diff'];
+    const writeExecTools = ['write_file', 'edit_file', 'run_command'];
+    const expectedTools = [...readOnlyTools, ...writeExecTools, 'report_task_result'];
+
+    assert.equal(tools.length, expectedTools.length, 'tools/list 返回工具数量应为 9');
+    for (const expected of expectedTools) {
       assert.ok(toolNames.includes(expected), `tools/list 缺少工具: ${expected}`);
+    }
+
+    for (const tool of tools) {
+      assert.ok(tool.annotations && typeof tool.annotations === 'object', `${tool.name} 缺少 annotations`);
+      assert.equal(typeof tool.annotations.title, 'string', `${tool.name} annotations.title 应为字符串`);
+      assert.ok(tool.annotations.title.trim().length > 0, `${tool.name} annotations.title 不能为空`);
+      assert.equal(typeof tool.annotations.readOnlyHint, 'boolean', `${tool.name} 缺少 readOnlyHint`);
+      assert.equal(typeof tool.annotations.destructiveHint, 'boolean', `${tool.name} 缺少 destructiveHint`);
+      assert.equal(typeof tool.annotations.idempotentHint, 'boolean', `${tool.name} 缺少 idempotentHint`);
+      assert.equal(tool.annotations.openWorldHint, false, `${tool.name} openWorldHint 应为 false`);
+
+      if (readOnlyTools.includes(tool.name)) {
+        assert.equal(tool.annotations.readOnlyHint, true, `${tool.name} readOnlyHint 应为 true`);
+        assert.equal(tool.annotations.destructiveHint, false, `${tool.name} destructiveHint 应为 false`);
+        assert.equal(tool.annotations.idempotentHint, true, `${tool.name} idempotentHint 应为 true`);
+      } else if (writeExecTools.includes(tool.name)) {
+        assert.equal(tool.annotations.readOnlyHint, false, `${tool.name} readOnlyHint 应为 false`);
+        assert.equal(tool.annotations.destructiveHint, true, `${tool.name} destructiveHint 应为 true`);
+      } else if (tool.name === 'report_task_result') {
+        assert.equal(tool.annotations.readOnlyHint, false, 'report_task_result readOnlyHint 应为 false');
+        assert.equal(tool.annotations.destructiveHint, false, 'report_task_result destructiveHint 应为 false');
+        assert.equal(tool.annotations.idempotentHint, true, 'report_task_result idempotentHint 应为 true');
+      }
     }
   });
 

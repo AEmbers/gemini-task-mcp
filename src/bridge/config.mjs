@@ -15,7 +15,7 @@ export const DEFAULT_BRIDGE_CONFIG = Object.freeze({
   port: 37820,
   allowedRoots: [],
   tunnelUrl: '',
-  bridgeDisplayName: 'Gemineko Local Bridge',
+  bridgeDisplayName: 'Gemini Ultra Worker Bridge',
   extraBlockedPatterns: [],
   oauthClients: [],
 });

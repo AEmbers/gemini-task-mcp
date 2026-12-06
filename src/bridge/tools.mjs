@@ -48,6 +48,13 @@ export const BRIDGE_TOOL_DEFINITIONS = [
   {
     name: 'list_directory',
     description: '列出白名单目录内的子文件与子目录（自动过滤敏感路径）。',
+    annotations: {
+      title: 'List Directory',
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: 'object',
       required: ['path'],
@@ -61,6 +68,13 @@ export const BRIDGE_TOOL_DEFINITIONS = [
   {
     name: 'read_file',
     description: '读取白名单目录内指定文件的 UTF-8 内容，支持按行范围切片。',
+    annotations: {
+      title: 'Read File',
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: 'object',
       required: ['path'],
@@ -74,6 +88,13 @@ export const BRIDGE_TOOL_DEFINITIONS = [
   {
     name: 'search_files',
     description: '在白名单目录内按关键字或正则检索文件内容。',
+    annotations: {
+      title: 'Search Files',
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: 'object',
       required: ['root', 'query'],
@@ -88,6 +109,13 @@ export const BRIDGE_TOOL_DEFINITIONS = [
   {
     name: 'git_status',
     description: '查看白名单 Git 仓库当前工作区状态。',
+    annotations: {
+      title: 'Git Status',
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: 'object',
       required: ['cwd'],
@@ -99,6 +127,13 @@ export const BRIDGE_TOOL_DEFINITIONS = [
   {
     name: 'git_diff',
     description: '查看白名单 Git 仓库的差异内容（支持 staged 与单文件过滤）。',
+    annotations: {
+      title: 'Git Diff',
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: 'object',
       required: ['cwd'],
@@ -112,6 +147,13 @@ export const BRIDGE_TOOL_DEFINITIONS = [
   {
     name: 'write_file',
     description: '写入或覆盖白名单目录内的文件（自动创建父目录，严禁写入敏感文件）。',
+    annotations: {
+      title: 'Write File',
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: 'object',
       required: ['path', 'content'],
@@ -124,6 +166,13 @@ export const BRIDGE_TOOL_DEFINITIONS = [
   {
     name: 'edit_file',
     description: '对白名单目录内文件执行精确文本替换；匹配多处且未传 replaceAll: true 时拒绝修改。',
+    annotations: {
+      title: 'Edit File',
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: 'object',
       required: ['path', 'target', 'replacement'],
@@ -138,6 +187,13 @@ export const BRIDGE_TOOL_DEFINITIONS = [
   {
     name: 'run_command',
     description: '在白名单 cwd 内执行受安全策略约束的命令（如测试、构建、类型检查），带超时和输出截断。',
+    annotations: {
+      title: 'Run Command',
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: 'object',
       required: ['command', 'cwd'],
@@ -151,6 +207,13 @@ export const BRIDGE_TOOL_DEFINITIONS = [
   {
     name: 'report_task_result',
     description: '任务完成/失败/需人工接管时强制调用此工具，将结构化结果原子落盘至 .local/tasks/<taskId>.json。',
+    annotations: {
+      title: 'Report Task Result',
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: 'object',
       required: ['taskId', 'status', 'summary'],

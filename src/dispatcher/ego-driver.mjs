@@ -179,6 +179,86 @@ if (
   });
 } else {
   const inputSelector = 'rich-textarea [contenteditable="true"], div.ql-editor[contenteditable="true"], div[role="textbox"][contenteditable="true"], textarea[aria-label]';
+
+  // 在点击输入框前，自动定位并切换至 Gemini「任务」(Task) Agent 模式，避免普通对话模式拒答本地目录任务
+  const taskModeResult = await page.evaluate(() => {
+    const isVisible = (el) => {
+      if (!el || typeof el.getBoundingClientRect !== "function") return false;
+      const style = window.getComputedStyle(el);
+      if (!style || style.display === "none" || style.visibility === "hidden" || Number.parseFloat(style.opacity) === 0) {
+        return false;
+      }
+      const rect = el.getBoundingClientRect();
+      return rect.width > 0 && rect.height > 0;
+    };
+
+    const modePattern = /^(任务|tasks?)(\s*(beta|new))?$/i;
+    const candidates = Array.from(
+      document.querySelectorAll('button, [role="button"], [role="tab"], [role="radio"], [role="menuitem"], [role="option"]')
+    ).filter((el) => {
+      if (!isVisible(el)) return false;
+      if (el.disabled || el.getAttribute("aria-disabled") === "true") return false;
+      const text = (el.innerText || el.textContent || "").replace(/\\s+/g, " ").trim();
+      const aria = (el.getAttribute("aria-label") || "").replace(/\\s+/g, " ").trim();
+      return modePattern.test(text) || modePattern.test(aria);
+    });
+
+    if (candidates.length === 0) {
+      return { found: false, switched: false, alreadyActive: false, reason: "TASK_MODE_BUTTON_NOT_FOUND" };
+    }
+
+    candidates.sort((a, b) => {
+      const score = (el) => {
+        let s = 0;
+        if (!el.closest('nav, aside, [role="navigation"]')) s += 10;
+        if (el.matches('button, [role="tab"], [role="radio"]')) s += 5;
+        return s;
+      };
+      return score(b) - score(a);
+    });
+
+    const target = candidates[0];
+    const label = (target.innerText || target.getAttribute("aria-label") || "").replace(/\\s+/g, " ").trim();
+    const alreadyActive =
+      target.getAttribute("aria-selected") === "true" ||
+      target.getAttribute("aria-pressed") === "true" ||
+      target.getAttribute("aria-checked") === "true" ||
+      target.getAttribute("data-selected") === "true";
+
+    if (alreadyActive) {
+      return { found: true, switched: false, alreadyActive: true, label };
+    }
+
+    document.querySelectorAll('[data-guw-task-mode-btn]').forEach((el) => el.removeAttribute('data-guw-task-mode-btn'));
+    target.setAttribute('data-guw-task-mode-btn', 'true');
+    return { found: true, switched: true, alreadyActive: false, label };
+  });
+
+  if (taskModeResult.found && taskModeResult.switched) {
+    try {
+      await page.click('[data-guw-task-mode-btn="true"]', { label: "switch to Gemini Task mode" });
+    } catch {
+      await page.evaluate(() => {
+        const btn = document.querySelector('[data-guw-task-mode-btn="true"]');
+        if (btn) btn.click();
+      });
+    }
+
+    // 等待模式切换完成并确认输入框重新就绪后再点击输入
+    await page.waitForTimeout(1000);
+    for (let attempt = 0; attempt < 15; attempt += 1) {
+      const ready = await page.evaluate((sel) => {
+        const el = document.querySelector(sel);
+        if (!el) return false;
+        const rect = el.getBoundingClientRect();
+        return rect.width > 0 && rect.height > 0;
+      }, inputSelector);
+      if (ready) break;
+      await page.waitForTimeout(400);
+    }
+    await page.waitForTimeout(400);
+  }
+
   await page.click(inputSelector, { label: "focus Gemini prompt input" });
   await page.keyboard.insertText(PAYLOAD.prompt);
   await page.waitForTimeout(500);
@@ -212,6 +292,7 @@ if (
     message: "已将任务指令投递至 Gemini 网页端会话，等待其调用本地 Bridge 执行并回传结果。",
     url: pageState.url,
     spaceId: task.spaceId,
+    taskModeSwitch: taskModeResult,
   });
 }
 `;

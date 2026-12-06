@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { writeJsonAtomic } from '../bridge/config.mjs';
+import { DEFAULT_BRIDGE_CONFIG, writeJsonAtomic } from '../bridge/config.mjs';
 import { assertValidTaskId } from '../bridge/tools.mjs';
 
 /** 任务状态枚举 */
@@ -96,7 +96,7 @@ export function createTaskRecord(params) {
     mode,
     allowedRoot: path.resolve(params.allowedRoot),
     goal: String(params.goal || '').trim(),
-    bridgeDisplayName: String(params.bridgeDisplayName || 'Gemineko Local Bridge').trim(),
+    bridgeDisplayName: String(params.bridgeDisplayName || DEFAULT_BRIDGE_CONFIG.bridgeDisplayName).trim(),
     createdAt: now,
     updatedAt: now,
     history: [
@@ -176,7 +176,7 @@ export function readTaskBundle(tasksDir, taskId) {
 
 /**
  * 生成发往 Google AI Ultra 网页端的标准化派单协议 Prompt。
- * 强制包含 `@<bridgeDisplayName>` 触发词、工作区边界、模式约束、`taskId` 与末尾调用 `report_task_result` 交接要求。
+ * 包含 `@<bridgeDisplayName>` 触发词、工作区路径范围、模式工具说明、`taskId` 与末尾调用 `report_task_result` 回传契约。
  * @param {{
  *   taskId: string,
  *   bridgeDisplayName?: string,
@@ -190,7 +190,7 @@ export function readTaskBundle(tasksDir, taskId) {
  */
 export function buildDispatchPrompt(options) {
   const taskId = assertValidTaskId(options?.taskId);
-  const bridgeDisplayName = String(options?.bridgeDisplayName || 'Gemineko Local Bridge').trim();
+  const bridgeDisplayName = String(options?.bridgeDisplayName || DEFAULT_BRIDGE_CONFIG.bridgeDisplayName).trim();
   if (!bridgeDisplayName) {
     throw new Error('bridgeDisplayName 不能为空');
   }
@@ -209,7 +209,7 @@ export function buildDispatchPrompt(options) {
     ? options.acceptanceCriteria.map((c) => String(c).trim()).filter(Boolean)
     : typeof options?.acceptanceCriteria === 'string' && options.acceptanceCriteria.trim()
       ? [options.acceptanceCriteria.trim()]
-      : ['严格依据实际读取或实测输出给出结论，禁止臆测或编造未执行的结果。'];
+      : ['基于实际读取的文件内容或运行结果给出结论，未确认的细节请明确标出。'];
 
   const contextFiles = Array.isArray(options?.contextFiles)
     ? options.contextFiles.map((f) => String(f).trim()).filter(Boolean)
@@ -217,39 +217,37 @@ export function buildDispatchPrompt(options) {
 
   const modeRule = mode === 'read_only'
     ? [
-        '- **权限模式：只读调研 (`read_only`)**',
-        '- 仅允许调用只读工具：`list_directory`、`read_file`、`search_files`、`git_status`、`git_diff`，以及末尾交接工具 `report_task_result`。',
-        '- 严禁调用 `write_file`、`edit_file` 或执行任何修改文件/状态的 `run_command`。',
+        '- **工作模式**: 只读调研 (`read_only`)',
+        '- **可用工具**: 仅使用只读工具 `list_directory`、`read_file`、`search_files`、`git_status`、`git_diff` 查看目录与代码，末尾调用 `report_task_result` 回传结果；不要调用 `write_file`、`edit_file` 或 `run_command`。',
       ].join('\n')
     : [
-        '- **权限模式：受控读写 (`read_write`)**',
-        '- 允许在工作区白名单内调用 `read_file`、`search_files`、`list_directory`、`git_status`、`git_diff`、`write_file`、`edit_file`、`run_command`。',
-        '- 任何修改后必须通过 `run_command` 运行对应测试或检查，确认实际结果后再回传。',
+        '- **工作模式**: 工程协作 (`read_write`)',
+        '- **可用工具**: 可在工作目录内使用 `list_directory`、`read_file`、`search_files`、`git_status`、`git_diff`、`write_file`、`edit_file`、`run_command`；修改后请运行相关测试或检查命令确认结果。',
       ].join('\n');
 
-  const contextSection = contextFiles.length > 0
-    ? `\n### 优先参考文件\n${contextFiles.map((f) => `- \`${f}\``).join('\n')}\n`
-    : '';
+  const contextLines = contextFiles.length > 0
+    ? ['', '### 优先参考文件', ...contextFiles.map((f) => `- \`${f}\``)]
+    : [];
 
   return [
     `@${bridgeDisplayName}`,
     '',
-    '你正在执行由本地 Antigravity 主控派发的受控工程子任务，请严格通过已挂载的本地 Bridge MCP 工具操作工作区。',
+    '请使用已连接的本地工程工具协助完成以下开发任务，文件操作仅限本次指定的工作目录范围。',
     '',
-    '### 任务身份与工作区边界',
+    '### 任务信息',
     `- **taskId**: \`${taskId}\``,
-    `- **允许工作区根目录 (allowedRoot)**: \`${allowedRoot}\``,
-    '- **安全红线**: 严禁越出 `allowedRoot`，严禁读取或修改 `.env`、`.env.*`、`.git/`、`local.config.json` 或私钥文件，严禁执行破坏性命令。',
+    `- **工作目录 (allowedRoot)**: \`${allowedRoot}\``,
     modeRule,
     '',
     '### 任务目标',
     goal,
-    contextSection.trimEnd(),
-    '### 验收标准',
+    ...contextLines,
+    '',
+    '### 完成标准',
     ...criteriaList.map((item, idx) => `${idx + 1}. ${item}`),
     '',
-    '### 强制交接协议（任务结束前必须执行）',
-    `无论任务成功、失败或因缺少信息/权限需人工介入，你在结束前**必须**调用一次 \`report_task_result\` 工具将结构化结果落盘：`,
+    '### 结果回传',
+    '任务结束前（无论完成、失败或需要进一步确认），请调用一次 `report_task_result` 工具提交结构化结果：',
     '```json',
     JSON.stringify(
       {
@@ -258,14 +256,12 @@ export function buildDispatchPrompt(options) {
         summary: '简明准确的结论或改动说明',
         modifiedFiles: [],
         testResults: { command: '', passed: true, summary: '' },
-        notes: '未决风险或下一步建议',
+        notes: '补充说明或后续建议',
       },
       null,
       2,
     ),
     '```',
-    `请确保 \`taskId\` 与 \`${taskId}\` 完全一致。`,
-  ]
-    .filter((line) => line !== undefined)
-    .join('\n');
+    `请保持 \`taskId\` 为 \`${taskId}\`。`,
+  ].join('\n');
 }

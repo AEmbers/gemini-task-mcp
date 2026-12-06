@@ -5,8 +5,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { DEFAULT_BRIDGE_CONFIG } from '../src/bridge/config.mjs';
 import { buildTunnelLaunchSpec, validateTunnelUrl } from '../src/bridge/tunnel.mjs';
-import { ConcurrencyGuard, ConcurrencyLimitError } from '../src/dispatcher/ego-driver.mjs';
+import { buildEgoDispatchScript, ConcurrencyGuard, ConcurrencyLimitError } from '../src/dispatcher/ego-driver.mjs';
 import {
   ALLOWED_TRANSITIONS,
   buildDispatchPrompt,
@@ -56,13 +57,15 @@ describe('Dispatcher 协议/状态机/并发锁属性测试与 MCP Stdio 测试'
     fs.rmSync(tempDir, { recursive: true, force: true });
   });
 
-  it('属性 1（120 组）：buildDispatchPrompt 必含 @bridge、边界、taskId、模式约束与 report_task_result 契约', () => {
+  it('属性 1（120 组）：buildDispatchPrompt 必含 @bridge、边界、taskId、模式约束与 report_task_result 契约，且不含误拒敏感词', () => {
     const seed = 20261212;
     const rng = createRng(seed);
+    const blockedPhrases = ['安全红线', '私钥', '破坏性命令', '严禁越出', '严禁'];
 
     for (let i = 0; i < 120; i += 1) {
       const taskId = `guw_${randomToken(rng, 6)}_${i}`;
-      const bridgeDisplayName = `Bridge-${randomToken(rng, 4)}`;
+      const bridgeDisplayName = i % 5 === 0 ? undefined : `Bridge-${randomToken(rng, 4)}`;
+      const expectedBridge = bridgeDisplayName || 'Gemini Ultra Worker Bridge';
       const allowedRoot = path.join(tempDir, `repo-${i}`);
       const mode = rng() > 0.5 ? 'read_only' : 'read_write';
       const goal = `完成模块 ${randomToken(rng, 6)} 分析与验证`;
@@ -77,16 +80,38 @@ describe('Dispatcher 协议/状态机/并发锁属性测试与 MCP Stdio 测试'
         contextFiles: [`src/${randomToken(rng, 5)}.mjs`],
       });
 
-      assert.ok(prompt.startsWith(`@${bridgeDisplayName}`), `种子 ${seed} 第 ${i} 组缺少 @触发词`);
+      assert.ok(prompt.startsWith(`@${expectedBridge}`), `种子 ${seed} 第 ${i} 组缺少 @触发词`);
       assert.ok(prompt.includes(taskId), `种子 ${seed} 第 ${i} 组缺少 taskId`);
       assert.ok(prompt.includes(path.resolve(allowedRoot)), `种子 ${seed} 第 ${i} 组缺少 allowedRoot`);
       assert.ok(prompt.includes('report_task_result'), `种子 ${seed} 第 ${i} 组缺少回传协议`);
+      for (const phrase of blockedPhrases) {
+        assert.equal(prompt.includes(phrase), false, `种子 ${seed} 第 ${i} 组不应包含容易触发误拒的词汇: ${phrase}`);
+      }
       if (mode === 'read_only') {
-        assert.ok(prompt.includes('严禁调用 `write_file`'), `种子 ${seed} 第 ${i} 组 read_only 约束缺失`);
+        assert.ok(prompt.includes('只读调研 (`read_only`)'), `种子 ${seed} 第 ${i} 组 read_only 约束缺失`);
+        assert.ok(prompt.includes('不要调用 `write_file`'), `种子 ${seed} 第 ${i} 组 read_only 工具说明缺失`);
       } else {
-        assert.ok(prompt.includes('受控读写'), `种子 ${seed} 第 ${i} 组 read_write 约束缺失`);
+        assert.ok(prompt.includes('工程协作 (`read_write`)'), `种子 ${seed} 第 ${i} 组 read_write 约束缺失`);
+        assert.ok(prompt.includes('`run_command`'), `种子 ${seed} 第 ${i} 组 read_write 工具说明缺失`);
       }
     }
+  });
+
+  it('默认 bridgeDisplayName 对齐为 Gemini Ultra Worker Bridge 且 Ego 派单脚本在输入前切换至 Task 模式', () => {
+    assert.equal(DEFAULT_BRIDGE_CONFIG.bridgeDisplayName, 'Gemini Ultra Worker Bridge');
+    const rec = createTaskRecord({ allowedRoot: tempDir, goal: '默认名称校验' });
+    assert.equal(rec.bridgeDisplayName, 'Gemini Ultra Worker Bridge');
+
+    const script = buildEgoDispatchScript({
+      taskId: rec.taskId,
+      prompt: '@Gemini Ultra Worker Bridge hello',
+    });
+    const switchIdx = script.indexOf('switch to Gemini Task mode');
+    const focusIdx = script.indexOf('focus Gemini prompt input');
+    assert.ok(switchIdx !== -1, '脚本缺少 Task 模式切换点击');
+    assert.ok(focusIdx !== -1, '脚本缺少输入框点击');
+    assert.ok(switchIdx < focusIdx, 'Task 模式切换必须位于点击输入框之前');
+    assert.ok(script.includes('任务|tasks?'), '脚本缺少中文「任务」与英文「Task」模式识别规则');
   });
 
   it('属性 2（120 组）：任务状态机严格校验合法与非法迁移', () => {
