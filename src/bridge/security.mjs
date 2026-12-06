@@ -142,7 +142,7 @@ export function isSensitiveSegment(segment) {
 
   if (lower === '.git') return true;
   if (lower === '.env' || lower.startsWith('.env.')) return true;
-  if (lower === 'local.config.json') return true;
+  if (lower === 'local.config.json' || lower === 'oauth-store.json') return true;
   if (lower === 'id_rsa' || lower.startsWith('id_rsa.') || lower === 'id_ed25519' || lower.startsWith('id_ed25519.')) {
     return true;
   }

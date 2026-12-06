@@ -4,12 +4,35 @@ import http from 'node:http';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { loadOrInitConfig } from './config.mjs';
+import {
+  buildAuthorizationServerMetadata,
+  buildProtectedResourceMetadata,
+  createOAuthManager,
+  OAuthError,
+} from './oauth.mjs';
 import { SecurityError } from './security.mjs';
 import { BRIDGE_TOOL_DEFINITIONS, createBridgeToolExecutor } from './tools.mjs';
 
 const SERVER_NAME = 'gemini-ultra-worker-bridge';
 const SERVER_VERSION = '0.1.0';
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
+const CORS_HEADERS = Object.freeze({
+  'access-control-allow-origin': '*',
+  'access-control-allow-methods': 'GET, POST, DELETE, OPTIONS',
+  'access-control-allow-headers': 'Authorization, Content-Type, Accept, Mcp-Session-Id, Mcp-Protocol-Version',
+  'access-control-expose-headers': 'Mcp-Session-Id, WWW-Authenticate',
+});
+
+/**
+ * 提取 `Authorization: Bearer <token>` 中的裸令牌。
+ * @param {string | undefined} authHeader
+ * @returns {string}
+ */
+export function extractBearerToken(authHeader) {
+  if (typeof authHeader !== 'string') return '';
+  const match = authHeader.match(/^Bearer\s+(.+)$/i);
+  return match ? match[1].trim() : '';
+}
 
 /**
  * 常量时间校验 `Authorization: Bearer <token>` 请求头。
@@ -19,17 +42,33 @@ const MAX_BODY_BYTES = 4 * 1024 * 1024;
  * @returns {boolean}
  */
 export function verifyBearerHeader(authHeader, expectedToken) {
-  if (typeof authHeader !== 'string' || typeof expectedToken !== 'string' || !expectedToken) {
+  if (typeof expectedToken !== 'string' || !expectedToken) {
     return false;
   }
-  const match = authHeader.match(/^Bearer\s+(.+)$/i);
-  if (!match) return false;
-  const provided = match[1].trim();
+  const provided = extractBearerToken(authHeader);
   if (!provided) return false;
 
   const expectedDigest = crypto.createHash('sha256').update(expectedToken, 'utf8').digest();
   const providedDigest = crypto.createHash('sha256').update(provided, 'utf8').digest();
   return crypto.timingSafeEqual(expectedDigest, providedDigest);
+}
+
+/**
+ * 推导对外访问的基准 Origin（优先取 tunnelUrl，其次取代理头或 Host）。
+ * @param {http.IncomingMessage} req
+ * @param {object} config
+ * @param {number} actualPort
+ * @returns {string}
+ */
+export function derivePublicOrigin(req, config, actualPort) {
+  if (typeof config?.tunnelUrl === 'string' && config.tunnelUrl.trim()) {
+    return config.tunnelUrl.trim().replace(/\/+$/, '');
+  }
+  const rawProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  const proto = rawProto === 'https' || rawProto === 'http' ? rawProto : 'http';
+  const rawHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+  const host = rawHost || `${config?.host || '127.0.0.1'}:${actualPort}`;
+  return `${proto}://${host}`.replace(/\/+$/, '');
 }
 
 /**
@@ -95,9 +134,40 @@ function sendJson(res, statusCode, payload, extraHeaders = {}) {
   res.writeHead(statusCode, {
     'content-type': 'application/json; charset=utf-8',
     'cache-control': 'no-store',
+    ...CORS_HEADERS,
     ...extraHeaders,
   });
   res.end(body);
+}
+
+function sendHtml(res, statusCode, html, extraHeaders = {}) {
+  res.writeHead(statusCode, {
+    'content-type': 'text/html; charset=utf-8',
+    'cache-control': 'no-store',
+    'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'",
+    'x-frame-options': 'DENY',
+    ...extraHeaders,
+  });
+  res.end(html);
+}
+
+/**
+ * 按 Content-Type 解析 form-urlencoded 或 JSON 请求体。
+ * @param {http.IncomingMessage} req
+ * @param {string} rawBody
+ * @returns {Record<string, unknown>}
+ */
+function parseStructuredBody(req, rawBody) {
+  const contentType = String(req.headers['content-type'] || '').toLowerCase();
+  const trimmed = (rawBody || '').trim();
+
+  if (contentType.includes('application/x-www-form-urlencoded')) {
+    return Object.fromEntries(new URLSearchParams(rawBody).entries());
+  }
+  if (contentType.includes('application/json') || trimmed.startsWith('{')) {
+    return trimmed ? JSON.parse(trimmed) : {};
+  }
+  return Object.fromEntries(new URLSearchParams(rawBody).entries());
 }
 
 /**
@@ -135,7 +205,22 @@ export async function createBridgeServer(options = {}) {
     tasksDir: paths.tasksDir,
   });
 
+  const oauth = createOAuthManager({
+    storePath: paths.oauthStorePath,
+    getConfig: getEffectiveConfig,
+  });
+
   const sessions = new Set();
+  let actualPort = loaded.config.port;
+
+  function isAuthorizedRequest(req, cfg) {
+    if (verifyBearerHeader(req.headers.authorization, cfg.token)) {
+      return true;
+    }
+    const provided = extractBearerToken(req.headers.authorization);
+    if (!provided) return false;
+    return oauth.verifyAccessToken(provided);
+  }
 
   async function handleJsonRpc(msg, sessionHeader) {
     if (!msg || typeof msg !== 'object') {
@@ -271,6 +356,12 @@ export async function createBridgeServer(options = {}) {
     try {
       const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
 
+      if (req.method === 'OPTIONS') {
+        res.writeHead(204, CORS_HEADERS);
+        res.end();
+        return;
+      }
+
       // 健康检查接口：绝不暴露 Token
       if (req.method === 'GET' && reqUrl.pathname === '/health') {
         const cfg = getEffectiveConfig();
@@ -282,17 +373,106 @@ export async function createBridgeServer(options = {}) {
           port: cfg.port,
           allowedRootsCount: cfg.allowedRoots.length,
           tunnelConfigured: Boolean(cfg.tunnelUrl),
+          oauthEnabled: true,
           timestamp: new Date().toISOString(),
         });
         return;
       }
 
+      // RFC 9728 受保护资源元数据
+      if (
+        req.method === 'GET'
+        && (reqUrl.pathname === '/.well-known/oauth-protected-resource'
+          || reqUrl.pathname === '/.well-known/oauth-protected-resource/mcp')
+      ) {
+        const cfg = getEffectiveConfig();
+        const publicOrigin = derivePublicOrigin(req, cfg, actualPort);
+        sendJson(res, 200, buildProtectedResourceMetadata(publicOrigin));
+        return;
+      }
+
+      // RFC 8414 授权服务器元数据（兼容 OpenID Discovery 探测路径）
+      if (
+        req.method === 'GET'
+        && (reqUrl.pathname === '/.well-known/oauth-authorization-server'
+          || reqUrl.pathname === '/.well-known/openid-configuration')
+      ) {
+        const cfg = getEffectiveConfig();
+        const publicOrigin = derivePublicOrigin(req, cfg, actualPort);
+        sendJson(res, 200, buildAuthorizationServerMetadata(publicOrigin));
+        return;
+      }
+
+      // RFC 7591 动态客户端注册
+      if (req.method === 'POST' && reqUrl.pathname === '/oauth/register') {
+        const rawBody = await readRequestBody(req);
+        let parsed;
+        try {
+          parsed = rawBody.trim() ? JSON.parse(rawBody) : {};
+        } catch {
+          throw new OAuthError(400, 'invalid_client_metadata', '请求体必须是合法 JSON');
+        }
+        const registered = oauth.registerClient(parsed);
+        sendJson(res, 201, registered);
+        return;
+      }
+
+      // OAuth 2.1 授权端点（确认页展示 & 表单提交）
+      if (reqUrl.pathname === '/oauth/authorize') {
+        if (req.method === 'GET') {
+          const cfg = getEffectiveConfig();
+          const queryParams = Object.fromEntries(reqUrl.searchParams.entries());
+          const { html } = oauth.renderAuthorizePage(queryParams, cfg.bridgeDisplayName);
+          sendHtml(res, 200, html);
+          return;
+        }
+        if (req.method === 'POST') {
+          const rawBody = await readRequestBody(req);
+          let formParams;
+          try {
+            formParams = parseStructuredBody(req, rawBody);
+          } catch {
+            throw new OAuthError(400, 'invalid_request', '授权请求体解析失败');
+          }
+          const outcome = oauth.submitAuthorization(formParams);
+          res.writeHead(302, {
+            location: outcome.redirectTo,
+            'cache-control': 'no-store',
+            ...CORS_HEADERS,
+          });
+          res.end();
+          return;
+        }
+        sendJson(res, 405, { error: 'Method Not Allowed' });
+        return;
+      }
+
+      // OAuth 2.1 令牌端点
+      if (req.method === 'POST' && reqUrl.pathname === '/oauth/token') {
+        const rawBody = await readRequestBody(req);
+        let body;
+        try {
+          body = parseStructuredBody(req, rawBody);
+        } catch {
+          throw new OAuthError(400, 'invalid_request', '令牌请求体解析失败');
+        }
+        const tokenResponse = oauth.exchangeToken({
+          authHeader: req.headers.authorization,
+          body,
+        });
+        sendJson(res, 200, tokenResponse);
+        return;
+      }
+
       if (reqUrl.pathname === '/mcp') {
         const cfg = getEffectiveConfig();
-        if (!verifyBearerHeader(req.headers.authorization, cfg.token)) {
+        if (!isAuthorizedRequest(req, cfg)) {
+          const publicOrigin = derivePublicOrigin(req, cfg, actualPort);
           sendJson(res, 401, {
             error: 'Unauthorized',
             message: 'Missing or invalid Bearer token',
+          }, {
+            'www-authenticate': `Bearer resource_metadata="${publicOrigin}/.well-known/oauth-protected-resource"`,
           });
           return;
         }
@@ -300,7 +480,7 @@ export async function createBridgeServer(options = {}) {
         if (req.method === 'DELETE') {
           const sid = req.headers['mcp-session-id'];
           if (typeof sid === 'string') sessions.delete(sid);
-          res.writeHead(204);
+          res.writeHead(204, CORS_HEADERS);
           res.end();
           return;
         }
@@ -334,7 +514,7 @@ export async function createBridgeServer(options = {}) {
             if (handled.body !== null) responses.push(handled.body);
           }
           if (responses.length === 0) {
-            res.writeHead(202);
+            res.writeHead(202, CORS_HEADERS);
             res.end();
             return;
           }
@@ -344,7 +524,7 @@ export async function createBridgeServer(options = {}) {
 
         const handled = await handleJsonRpc(parsed, sessionHeader);
         if (handled.status === 202 || handled.body === null) {
-          res.writeHead(202, handled.headers || {});
+          res.writeHead(202, { ...CORS_HEADERS, ...(handled.headers || {}) });
           res.end();
           return;
         }
@@ -354,6 +534,13 @@ export async function createBridgeServer(options = {}) {
 
       sendJson(res, 404, { error: 'Not Found' });
     } catch (err) {
+      if (err instanceof OAuthError) {
+        const extra = err.statusCode === 401 && err.error === 'invalid_client'
+          ? { 'www-authenticate': 'Basic realm="gemini-ultra-worker-bridge"' }
+          : {};
+        sendJson(res, err.statusCode, err.toJSON(), extra);
+        return;
+      }
       sendJson(res, 500, { error: err.message || 'Internal Server Error' });
     }
   });
@@ -368,13 +555,14 @@ export async function createBridgeServer(options = {}) {
   });
 
   const address = server.address();
-  const actualPort = typeof address === 'object' && address ? address.port : initialConfig.port;
+  actualPort = typeof address === 'object' && address ? address.port : initialConfig.port;
 
   return {
     server,
     port: actualPort,
     host: initialConfig.host,
     paths,
+    oauth,
     getEffectiveConfig,
     async close() {
       await new Promise((resolve) => server.close(() => resolve()));

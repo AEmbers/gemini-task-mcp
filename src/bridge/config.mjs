@@ -17,7 +17,44 @@ export const DEFAULT_BRIDGE_CONFIG = Object.freeze({
   tunnelUrl: '',
   bridgeDisplayName: 'Gemineko Local Bridge',
   extraBlockedPatterns: [],
+  oauthClients: [],
 });
+
+/**
+ * 规范化配置中的静态预设 OAuth 客户端列表（仅保留含有效 client_id 的条目）。
+ * @param {unknown} rawClients
+ * @returns {Array<{ client_id: string, client_secret?: string, client_name?: string, redirect_uris: string[], token_endpoint_auth_method?: string, scope?: string }>}
+ */
+function normalizeOAuthClients(rawClients) {
+  if (!Array.isArray(rawClients)) return [];
+  const list = [];
+  for (const item of rawClients) {
+    if (!item || typeof item !== 'object') continue;
+    const clientId = typeof item.client_id === 'string' ? item.client_id.trim() : '';
+    if (!clientId) continue;
+    const redirectUris = Array.isArray(item.redirect_uris)
+      ? item.redirect_uris.filter((u) => typeof u === 'string' && u.trim()).map((u) => u.trim())
+      : [];
+    const entry = {
+      client_id: clientId,
+      redirect_uris: redirectUris,
+    };
+    if (typeof item.client_secret === 'string' && item.client_secret.length > 0) {
+      entry.client_secret = item.client_secret;
+    }
+    if (typeof item.client_name === 'string' && item.client_name.trim()) {
+      entry.client_name = item.client_name.trim();
+    }
+    if (typeof item.token_endpoint_auth_method === 'string' && item.token_endpoint_auth_method.trim()) {
+      entry.token_endpoint_auth_method = item.token_endpoint_auth_method.trim();
+    }
+    if (typeof item.scope === 'string' && item.scope.trim()) {
+      entry.scope = item.scope.trim();
+    }
+    list.push(entry);
+  }
+  return list;
+}
 
 /**
  * 解析项目本地运行时目录及关键文件路径（均位于 .gitignore 忽略的 .local/ 下）。
@@ -39,6 +76,7 @@ export function resolveLocalPaths(projectRoot = DEFAULT_PROJECT_ROOT) {
     configPath,
     tasksDir: path.join(localDir, 'tasks'),
     auditLogPath: path.join(localDir, 'audit.jsonl'),
+    oauthStorePath: path.join(localDir, 'oauth-store.json'),
     pidPath: path.join(localDir, 'bridge.pid'),
     bridgeLogPath: path.join(localDir, 'bridge.log'),
     egoScriptsDir: path.join(localDir, 'ego-scripts'),
@@ -135,6 +173,7 @@ export function loadOrInitConfig(options = {}) {
     extraBlockedPatterns: Array.isArray(diskConfig.extraBlockedPatterns)
       ? diskConfig.extraBlockedPatterns.filter((p) => typeof p === 'string' && p.trim())
       : [],
+    oauthClients: normalizeOAuthClients(diskConfig.oauthClients),
   };
 
   if (needsPersist) {
@@ -191,6 +230,9 @@ export function saveConfigPatch(patch, options = {}) {
     extraBlockedPatterns: Array.isArray(patch.extraBlockedPatterns)
       ? patch.extraBlockedPatterns.filter((p) => typeof p === 'string' && p.trim())
       : config.extraBlockedPatterns,
+    oauthClients: Array.isArray(patch.oauthClients)
+      ? normalizeOAuthClients(patch.oauthClients)
+      : config.oauthClients,
   };
   writeJsonAtomic(paths.configPath, next);
   return next;
