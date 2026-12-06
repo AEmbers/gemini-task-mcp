@@ -1,0 +1,763 @@
+#!/usr/bin/env node
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { loadOrInitConfig, saveConfigPatch } from '../bridge/config.mjs';
+import { detectCloudflared, probeTunnelHealth, validateTunnelUrl } from '../bridge/tunnel.mjs';
+import {
+  ConcurrencyGuard,
+  detectEgoBrowser,
+  dispatchViaEgoBrowser,
+} from '../dispatcher/ego-driver.mjs';
+import {
+  buildDispatchPrompt,
+  createTaskRecord,
+  readTaskBundle,
+  saveTaskMeta,
+  TASK_STATES,
+  TERMINAL_STATES,
+  transitionTaskState,
+} from '../dispatcher/protocol.mjs';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const PROJECT_ROOT = path.resolve(__dirname, '../..');
+const BRIDGE_ENTRY = path.join(PROJECT_ROOT, 'src', 'bridge', 'server.mjs');
+
+const SERVER_NAME = 'gemini-ultra-worker';
+const SERVER_VERSION = '0.1.0';
+
+/** MCP 工具列表定义 */
+export const MCP_TOOLS = [
+  {
+    name: 'gemini_ultra_doctor',
+    description: '自检 Node.js 环境、本地 Bridge 健康状态、公网隧道（cloudflared / tunnelUrl）、白名单目录与 ego-browser.exe 可用性。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        probeTunnel: {
+          type: 'boolean',
+          description: '是否对已配置的 tunnelUrl 发起公网 /health 连通性探测，默认 true',
+          default: true,
+        },
+      },
+    },
+  },
+  {
+    name: 'gemini_ultra_bridge_control',
+    description: '控制本地受控 Bridge 服务与配置（查看状态、启停后台进程、查看审计日志尾部、配置 allowedRoots / tunnelUrl）。',
+    inputSchema: {
+      type: 'object',
+      required: ['action'],
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['status', 'start', 'stop', 'audit_tail', 'configure_roots'],
+          description: '管理动作',
+        },
+        allowedRoots: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '当 action 为 configure_roots 时传入的目录白名单列表',
+        },
+        tunnelUrl: {
+          type: 'string',
+          description: '可选同步更新公网 HTTPS 隧道域名（configure_roots 时生效）',
+        },
+        bridgeDisplayName: {
+          type: 'string',
+          description: '可选同步更新 Gemini 关联应用显示名称（如 Gemineko Local Bridge）',
+        },
+        lines: {
+          type: 'integer',
+          description: '当 action 为 audit_tail 时返回的最近日志条数，默认 20',
+          default: 20,
+        },
+      },
+    },
+  },
+  {
+    name: 'gemini_ultra_dispatch',
+    description: '创建标准派单任务单并通过 ego-browser 投递到 Google AI Ultra 网页端（内置并发上限锁 maxConcurrency=1），等待或异步监听 .local/tasks/<taskId>.json 结果。',
+    inputSchema: {
+      type: 'object',
+      required: ['allowedRoot', 'goal'],
+      properties: {
+        allowedRoot: {
+          type: 'string',
+          description: '本次任务授权的工作区根目录（必须在 Bridge allowedRoots 白名单内）',
+        },
+        goal: {
+          type: 'string',
+          description: '清晰具体的任务目标与约束描述',
+        },
+        mode: {
+          type: 'string',
+          enum: ['read_only', 'read_write'],
+          description: '只读调研或受控读写模式，默认 read_only',
+          default: 'read_only',
+        },
+        acceptanceCriteria: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '明确验收标准清单',
+        },
+        contextFiles: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '建议优先阅读的文件路径列表',
+        },
+        async: {
+          type: 'boolean',
+          description: '是否异步投递后立即返回 taskId（后台监听结果落盘），默认 false',
+          default: false,
+        },
+        waitTimeoutMs: {
+          type: 'integer',
+          description: '同步等待结果落盘超时毫秒数，默认 180000',
+          default: 180000,
+        },
+        dryRun: {
+          type: 'boolean',
+          description: '仅生成协议与任务单而不实际拉起 ego-browser（用于调试或联调验证），默认 false',
+          default: false,
+        },
+      },
+    },
+  },
+  {
+    name: 'gemini_ultra_status',
+    description: '查询指定任务（或最近任务列表）当前状态与本地 Bridge .local/audit.jsonl 关联审计轨迹。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        taskId: { type: 'string', description: '任务单号；留空则列出最近任务' },
+        auditLimit: { type: 'integer', description: '附加返回的最近审计条数，默认 20', default: 20 },
+      },
+    },
+  },
+  {
+    name: 'gemini_ultra_result',
+    description: '读取 .local/tasks/<taskId>.json 中由 Bridge report_task_result 落盘的结构化任务结果。',
+    inputSchema: {
+      type: 'object',
+      required: ['taskId'],
+      properties: {
+        taskId: { type: 'string', description: '任务单号' },
+      },
+    },
+  },
+];
+
+function logStderr(msg) {
+  process.stderr.write(`[${SERVER_NAME}] ${msg}\n`);
+}
+
+function mcpTextResult(payload, isError = false) {
+  const res = {
+    content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }],
+  };
+  if (isError) res.isError = true;
+  return res;
+}
+
+/**
+ * 探测本地 Bridge `/health`。
+ */
+async function probeLocalBridge(host, port, timeoutMs = 2000) {
+  const url = `http://${host}:${port}/health`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, { signal: controller.signal });
+    const data = await res.json();
+    return { reachable: res.ok && Boolean(data?.ok), url, status: res.status, data };
+  } catch (err) {
+    return { reachable: false, url, error: err.message };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * 读取 `.local/audit.jsonl` 末尾 N 条结构化记录。
+ */
+function readAuditTail(auditLogPath, limit = 20) {
+  if (!fs.existsSync(auditLogPath)) return [];
+  const raw = fs.readFileSync(auditLogPath, 'utf8');
+  const lines = raw.split(/\r?\n/).filter((l) => l.trim().length > 0);
+  const sliced = lines.slice(-Math.max(1, Math.min(limit, 200)));
+  return sliced.map((line) => {
+    try {
+      return JSON.parse(line);
+    } catch {
+      return { raw: line };
+    }
+  });
+}
+
+/**
+ * 等待 `.local/tasks/<taskId>.json` 落盘，并同步更新 `.meta.json` 状态。
+ */
+async function waitForTaskResultFile(tasksDir, taskId, timeoutMs, pollIntervalMs = 1500) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const bundle = readTaskBundle(tasksDir, taskId);
+    if (bundle.result) {
+      return bundle.result;
+    }
+    await new Promise((r) => setTimeout(r, pollIntervalMs));
+  }
+  return null;
+}
+
+/**
+ * 创建可独立测试的 MCP 请求处理器实例。
+ * @param {{ projectRoot?: string, configPath?: string, concurrencyGuard?: ConcurrencyGuard }} [options]
+ */
+export function createMcpServerCore(options = {}) {
+  const projectRoot = options.projectRoot || PROJECT_ROOT;
+  const configPath = options.configPath;
+  const guard = options.concurrencyGuard || new ConcurrencyGuard(1);
+
+  async function handleDoctor(args = {}) {
+    const { config, paths } = loadOrInitConfig({ projectRoot, configPath });
+    const localBridge = await probeLocalBridge(config.host, config.port);
+    const cloudflared = detectCloudflared();
+    const tunnelCheck = validateTunnelUrl(config.tunnelUrl);
+    const shouldProbeTunnel = args?.probeTunnel !== false;
+    const tunnelProbe = shouldProbeTunnel && tunnelCheck.valid
+      ? await probeTunnelHealth(tunnelCheck.normalizedUrl)
+      : null;
+
+    const rootsStatus = config.allowedRoots.map((root) => ({
+      path: root,
+      exists: fs.existsSync(root),
+    }));
+    const egoBrowser = detectEgoBrowser();
+
+    const warnings = [];
+    if (!localBridge.reachable) warnings.push('本地 Bridge 未运行，可使用 gemini_ultra_bridge_control(action="start") 启动。');
+    if (rootsStatus.length === 0) warnings.push('尚未配置 allowedRoots 白名单目录。');
+    if (!tunnelCheck.valid) warnings.push(`公网隧道待配置：${tunnelCheck.reason}`);
+    if (!egoBrowser.installed) warnings.push(`未检测到 ego-browser.exe: ${egoBrowser.binPath}`);
+
+    return mcpTextResult({
+      ok: warnings.length === 0,
+      nodeVersion: process.version,
+      projectRoot,
+      configPath: paths.configPath,
+      tokenConfigured: Boolean(config.token && config.token.length >= 16),
+      bridgeDisplayName: config.bridgeDisplayName,
+      localBridge,
+      tunnel: {
+        cloudflared,
+        config: tunnelCheck,
+        remoteHealth: tunnelProbe,
+      },
+      allowedRoots: rootsStatus,
+      egoBrowser,
+      concurrency: {
+        maxConcurrency: guard.maxConcurrency,
+        activeTasks: guard.listActive(),
+      },
+      warnings,
+    });
+  }
+
+  async function handleBridgeControl(args = {}) {
+    const action = args?.action;
+    const { config, paths } = loadOrInitConfig({ projectRoot, configPath });
+
+    if (action === 'status') {
+      const health = await probeLocalBridge(config.host, config.port);
+      const pidInfo = fs.existsSync(paths.pidPath)
+        ? JSON.parse(fs.readFileSync(paths.pidPath, 'utf8'))
+        : null;
+      return mcpTextResult({
+        running: health.reachable,
+        health,
+        pidInfo,
+        configPath: paths.configPath,
+        allowedRoots: config.allowedRoots,
+        tunnelUrl: config.tunnelUrl,
+        bridgeDisplayName: config.bridgeDisplayName,
+      });
+    }
+
+    if (action === 'start') {
+      const existing = await probeLocalBridge(config.host, config.port);
+      if (existing.reachable) {
+        return mcpTextResult({ started: false, alreadyRunning: true, health: existing });
+      }
+
+      fs.mkdirSync(paths.localDir, { recursive: true });
+      const logFd = fs.openSync(paths.bridgeLogPath, 'a');
+      const child = spawn(process.execPath, [BRIDGE_ENTRY], {
+        cwd: projectRoot,
+        detached: true,
+        windowsHide: true,
+        stdio: ['ignore', logFd, logFd],
+        env: {
+          ...process.env,
+          GEMINI_ULTRA_LOCAL_DIR: paths.localDir,
+          GEMINI_ULTRA_CONFIG_PATH: paths.configPath,
+        },
+      });
+      child.unref();
+      fs.closeSync(logFd);
+
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline) {
+        const probe = await probeLocalBridge(config.host, config.port, 800);
+        if (probe.reachable) {
+          return mcpTextResult({ started: true, pid: child.pid, health: probe });
+        }
+        await new Promise((r) => setTimeout(r, 200));
+      }
+
+      return mcpTextResult({
+        started: false,
+        pid: child.pid,
+        error: `Bridge 在 5 秒内未响应 /health，请检查日志 ${paths.bridgeLogPath}`,
+      }, true);
+    }
+
+    if (action === 'stop') {
+      if (!fs.existsSync(paths.pidPath)) {
+        const probe = await probeLocalBridge(config.host, config.port, 800);
+        return mcpTextResult({
+          stopped: !probe.reachable,
+          message: probe.reachable
+            ? '未找到 bridge.pid，但端口仍在监听，可能由外部终端手动启动'
+            : 'Bridge 当前未在运行',
+        }, probe.reachable);
+      }
+
+      const pidData = JSON.parse(fs.readFileSync(paths.pidPath, 'utf8'));
+      const pid = Number(pidData?.pid);
+      if (Number.isInteger(pid) && pid > 0) {
+        try {
+          process.kill(pid, 'SIGTERM');
+        } catch (err) {
+          if (err.code !== 'ESRCH') {
+            return mcpTextResult({ stopped: false, pid, error: err.message }, true);
+          }
+        }
+      }
+      try {
+        fs.unlinkSync(paths.pidPath);
+      } catch {
+        // 忽略清理失败
+      }
+      return mcpTextResult({ stopped: true, pid });
+    }
+
+    if (action === 'audit_tail') {
+      const limit = Number.parseInt(args?.lines, 10) || 20;
+      const entries = readAuditTail(paths.auditLogPath, limit);
+      return mcpTextResult({
+        auditLogPath: paths.auditLogPath,
+        count: entries.length,
+        entries,
+      });
+    }
+
+    if (action === 'configure_roots') {
+      const nextRoots = Array.isArray(args?.allowedRoots) ? args.allowedRoots : undefined;
+      if (nextRoots) {
+        for (const root of nextRoots) {
+          if (!fs.existsSync(path.resolve(root))) {
+            return mcpTextResult({ error: `目录不存在: ${root}` }, true);
+          }
+        }
+      }
+      const patch = {};
+      if (nextRoots) patch.allowedRoots = nextRoots;
+      if (typeof args?.tunnelUrl === 'string') patch.tunnelUrl = args.tunnelUrl;
+      if (typeof args?.bridgeDisplayName === 'string') patch.bridgeDisplayName = args.bridgeDisplayName;
+
+      const updated = saveConfigPatch(patch, { projectRoot, configPath });
+      return mcpTextResult({
+        updated: true,
+        configPath: paths.configPath,
+        allowedRoots: updated.allowedRoots,
+        tunnelUrl: updated.tunnelUrl,
+        bridgeDisplayName: updated.bridgeDisplayName,
+      });
+    }
+
+    return mcpTextResult({ error: `不支持的 action: ${action}` }, true);
+  }
+
+  async function handleDispatch(args = {}) {
+    const { config, paths } = loadOrInitConfig({ projectRoot, configPath });
+    const allowedRoot = typeof args?.allowedRoot === 'string' ? path.resolve(args.allowedRoot) : '';
+    const goal = typeof args?.goal === 'string' ? args.goal.trim() : '';
+
+    if (!allowedRoot || !goal) {
+      return mcpTextResult({ error: 'allowedRoot 与 goal 均为必填参数' }, true);
+    }
+
+    const mode = args?.mode === 'read_write' ? 'read_write' : 'read_only';
+    const isAsync = Boolean(args?.async);
+    const dryRun = Boolean(args?.dryRun);
+    const waitTimeoutMs = Math.min(Math.max(Number(args?.waitTimeoutMs) || 180_000, 1000), 600_000);
+
+    // 创建任务记录（queued）并申请并发锁
+    let record = createTaskRecord({
+      allowedRoot,
+      mode,
+      goal,
+      bridgeDisplayName: config.bridgeDisplayName,
+    });
+
+    try {
+      guard.acquire(record.taskId);
+    } catch (err) {
+      return mcpTextResult({
+        dispatched: false,
+        error: err.message,
+        code: err.code,
+        activeTasks: guard.listActive(),
+      }, true);
+    }
+
+    const releaseGuard = () => guard.release(record.taskId);
+
+    try {
+      const prompt = buildDispatchPrompt({
+        taskId: record.taskId,
+        bridgeDisplayName: config.bridgeDisplayName,
+        allowedRoot,
+        mode,
+        goal,
+        acceptanceCriteria: args?.acceptanceCriteria,
+        contextFiles: args?.contextFiles,
+      });
+
+      record = transitionTaskState(record, TASK_STATES.DISPATCHED, 'prompt_built');
+      saveTaskMeta(paths.tasksDir, record);
+
+      const driverRes = await dispatchViaEgoBrowser({
+        taskId: record.taskId,
+        prompt,
+        egoScriptsDir: paths.egoScriptsDir,
+        dryRun,
+      });
+
+      if (!driverRes.ok) {
+        const nextState = driverRes.status === TASK_STATES.NEEDS_HUMAN_ACTION
+          ? TASK_STATES.NEEDS_HUMAN_ACTION
+          : TASK_STATES.FAILED;
+        record = transitionTaskState(record, nextState, driverRes.reason || driverRes.message);
+        saveTaskMeta(paths.tasksDir, record);
+        releaseGuard();
+
+        return mcpTextResult({
+          dispatched: false,
+          taskId: record.taskId,
+          status: record.status,
+          reason: driverRes.reason,
+          message: driverRes.message,
+          driverRes,
+        }, nextState === TASK_STATES.FAILED);
+      }
+
+      record = transitionTaskState(record, TASK_STATES.RUNNING, 'submitted_to_gemini_web');
+      saveTaskMeta(paths.tasksDir, record);
+
+      if (isAsync || dryRun) {
+        if (dryRun) {
+          releaseGuard();
+        } else {
+          // 后台监听结果落盘后再释放并发锁，避免并发撞单
+          void waitForTaskResultFile(paths.tasksDir, record.taskId, waitTimeoutMs).then((res) => {
+            if (res && TERMINAL_STATES.has(res.status)) {
+              const latest = readTaskBundle(paths.tasksDir, record.taskId).meta || record;
+              if (!TERMINAL_STATES.has(latest.status)) {
+                saveTaskMeta(paths.tasksDir, transitionTaskState(latest, res.status, 'bridge_reported'));
+              }
+            }
+          }).finally(() => {
+            releaseGuard();
+          });
+        }
+
+        return mcpTextResult({
+          dispatched: true,
+          async: isAsync,
+          dryRun,
+          taskId: record.taskId,
+          status: record.status,
+          resultFile: path.join(paths.tasksDir, `${record.taskId}.json`),
+          promptPreview: prompt,
+        });
+      }
+
+      // 同步等待 .local/tasks/<taskId>.json 落盘
+      const result = await waitForTaskResultFile(paths.tasksDir, record.taskId, waitTimeoutMs);
+      if (!result) {
+        record = transitionTaskState(record, TASK_STATES.FAILED, 'wait_timeout');
+        saveTaskMeta(paths.tasksDir, record);
+        releaseGuard();
+        return mcpTextResult({
+          dispatched: true,
+          taskId: record.taskId,
+          status: TASK_STATES.FAILED,
+          error: `等待结果文件超时 (${waitTimeoutMs}ms)，可通过 gemini_ultra_status / gemini_ultra_result 继续排查`,
+        }, true);
+      }
+
+      const terminalStatus = TERMINAL_STATES.has(result.status) ? result.status : TASK_STATES.COMPLETED;
+      record = transitionTaskState(record, terminalStatus, 'bridge_reported');
+      saveTaskMeta(paths.tasksDir, record);
+      releaseGuard();
+
+      return mcpTextResult({
+        dispatched: true,
+        taskId: record.taskId,
+        status: record.status,
+        result,
+      });
+    } catch (err) {
+      try {
+        if (!TERMINAL_STATES.has(record.status)) {
+          record = transitionTaskState(record, TASK_STATES.FAILED, err.message);
+          saveTaskMeta(paths.tasksDir, record);
+        }
+      } catch {
+        // 忽略状态收尾异常
+      }
+      releaseGuard();
+      return mcpTextResult({ error: err.message, taskId: record.taskId }, true);
+    }
+  }
+
+  async function handleStatus(args = {}) {
+    const { paths } = loadOrInitConfig({ projectRoot, configPath });
+    const auditLimit = Number.parseInt(args?.auditLimit, 10) || 20;
+    const recentAudit = readAuditTail(paths.auditLogPath, auditLimit);
+
+    if (args?.taskId) {
+      const bundle = readTaskBundle(paths.tasksDir, args.taskId);
+      const effectiveStatus = bundle.result?.status || bundle.meta?.status || 'unknown';
+      return mcpTextResult({
+        taskId: bundle.taskId,
+        status: effectiveStatus,
+        meta: bundle.meta,
+        result: bundle.result,
+        recentAudit,
+      });
+    }
+
+    const files = fs.existsSync(paths.tasksDir)
+      ? fs.readdirSync(paths.tasksDir).filter((f) => f.endsWith('.meta.json'))
+      : [];
+    const tasks = files
+      .map((f) => {
+        try {
+          return JSON.parse(fs.readFileSync(path.join(paths.tasksDir, f), 'utf8'));
+        } catch {
+          return null;
+        }
+      })
+      .filter(Boolean)
+      .sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)))
+      .slice(0, 20);
+
+    return mcpTextResult({
+      activeConcurrency: guard.listActive(),
+      tasks,
+      recentAudit,
+    });
+  }
+
+  async function handleResult(args = {}) {
+    const { paths } = loadOrInitConfig({ projectRoot, configPath });
+    const bundle = readTaskBundle(paths.tasksDir, args?.taskId);
+    if (!bundle.result) {
+      return mcpTextResult({
+        found: false,
+        taskId: bundle.taskId,
+        status: bundle.meta?.status || 'pending_or_unknown',
+        meta: bundle.meta,
+        message: '尚未收到 Bridge report_task_result 落盘结果',
+      });
+    }
+    return mcpTextResult({
+      found: true,
+      taskId: bundle.taskId,
+      result: bundle.result,
+    });
+  }
+
+  /**
+   * 处理单条 JSON-RPC 2.0 消息并返回响应对象（通知返回 null）。
+   */
+  async function handleJsonRpcMessage(msg) {
+    if (!msg || typeof msg !== 'object') {
+      return { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request' } };
+    }
+
+    const { id, method, params } = msg;
+    const hasId = id !== undefined && id !== null;
+    if (!hasId) {
+      return null;
+    }
+
+    try {
+      if (method === 'initialize') {
+        return {
+          jsonrpc: '2.0',
+          id,
+          result: {
+            protocolVersion: params?.protocolVersion || '2024-11-05',
+            capabilities: { tools: {} },
+            serverInfo: {
+              name: SERVER_NAME,
+              version: SERVER_VERSION,
+            },
+          },
+        };
+      }
+
+      if (method === 'ping') {
+        return { jsonrpc: '2.0', id, result: {} };
+      }
+
+      if (method === 'tools/list') {
+        return { jsonrpc: '2.0', id, result: { tools: MCP_TOOLS } };
+      }
+
+      if (method === 'tools/call') {
+        const toolName = params?.name;
+        const toolArgs = params?.arguments || {};
+        let result;
+        if (toolName === 'gemini_ultra_doctor') {
+          result = await handleDoctor(toolArgs);
+        } else if (toolName === 'gemini_ultra_bridge_control') {
+          result = await handleBridgeControl(toolArgs);
+        } else if (toolName === 'gemini_ultra_dispatch') {
+          result = await handleDispatch(toolArgs);
+        } else if (toolName === 'gemini_ultra_status') {
+          result = await handleStatus(toolArgs);
+        } else if (toolName === 'gemini_ultra_result') {
+          result = await handleResult(toolArgs);
+        } else {
+          return {
+            jsonrpc: '2.0',
+            id,
+            error: { code: -32601, message: `未知工具: ${toolName}` },
+          };
+        }
+        return { jsonrpc: '2.0', id, result };
+      }
+
+      return {
+        jsonrpc: '2.0',
+        id,
+        error: { code: -32601, message: `不支持的方法: ${method}` },
+      };
+    } catch (err) {
+      logStderr(`处理 ${method} 异常: ${err.stack || err.message}`);
+      return {
+        jsonrpc: '2.0',
+        id,
+        error: { code: -32603, message: err.message || '内部执行错误' },
+      };
+    }
+  }
+
+  return {
+    handleJsonRpcMessage,
+  };
+}
+
+/**
+ * 启动 Stdio MCP 传输循环（同时兼容 newline-delimited JSON-RPC 与 Content-Length 帧格式）。
+ */
+function startStdioLoop() {
+  const core = createMcpServerCore();
+  let buffer = Buffer.alloc(0);
+  let framingMode = 'newline'; // 若检测到 Content-Length 头则自动切换为 content-length 回包
+
+  function writeResponse(payload) {
+    if (!payload) return;
+    const json = JSON.stringify(payload);
+    if (framingMode === 'content-length') {
+      const bodyBuf = Buffer.from(json, 'utf8');
+      const header = `Content-Length: ${bodyBuf.byteLength}\r\n\r\n`;
+      process.stdout.write(header);
+      process.stdout.write(bodyBuf);
+    } else {
+      process.stdout.write(`${json}\n`);
+    }
+  }
+
+  function dispatchRawMessage(rawText) {
+    let parsed;
+    try {
+      parsed = JSON.parse(rawText);
+    } catch (err) {
+      logStderr(`JSON 解析失败: ${err.message}`);
+      writeResponse({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } });
+      return;
+    }
+
+    void core.handleJsonRpcMessage(parsed).then((response) => {
+      if (response) writeResponse(response);
+    });
+  }
+
+  function processBuffer() {
+    while (buffer.length > 0) {
+      const asStringHead = buffer.subarray(0, Math.min(buffer.length, 64)).toString('utf8');
+      if (/^Content-Length:\s*\d+/i.test(asStringHead)) {
+        framingMode = 'content-length';
+        const headerEndCrlf = buffer.indexOf('\r\n\r\n');
+        const headerEndLf = buffer.indexOf('\n\n');
+        const sepIdx = headerEndCrlf !== -1 ? headerEndCrlf : headerEndLf;
+        const sepLen = headerEndCrlf !== -1 ? 4 : 2;
+        if (sepIdx === -1) return;
+
+        const headerText = buffer.subarray(0, sepIdx).toString('utf8');
+        const match = headerText.match(/Content-Length:\s*(\d+)/i);
+        if (!match) {
+          buffer = buffer.subarray(sepIdx + sepLen);
+          continue;
+        }
+        const contentLength = Number.parseInt(match[1], 10);
+        const totalLen = sepIdx + sepLen + contentLength;
+        if (buffer.length < totalLen) return;
+
+        const body = buffer.subarray(sepIdx + sepLen, totalLen).toString('utf8');
+        buffer = buffer.subarray(totalLen);
+        dispatchRawMessage(body);
+        continue;
+      }
+
+      // 默认按 newline-delimited JSON-RPC 逐行解析
+      const nlIdx = buffer.indexOf('\n');
+      if (nlIdx === -1) return;
+      const line = buffer.subarray(0, nlIdx).toString('utf8').trim();
+      buffer = buffer.subarray(nlIdx + 1);
+      if (!line) continue;
+      dispatchRawMessage(line);
+    }
+  }
+
+  process.stdin.on('data', (chunk) => {
+    buffer = Buffer.concat([buffer, chunk]);
+    processBuffer();
+  });
+
+  process.stdin.on('end', () => process.exit(0));
+  process.on('SIGINT', () => process.exit(0));
+  process.on('SIGTERM', () => process.exit(0));
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+  startStdioLoop();
+}

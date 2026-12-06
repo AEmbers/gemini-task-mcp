@@ -1,0 +1,546 @@
+import { execFile, spawn } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { promisify } from 'node:util';
+import { writeJsonAtomic } from './config.mjs';
+import { assertAllowedPath, assertSafeCommand, isSensitiveSegment, SecurityError } from './security.mjs';
+
+const execFileAsync = promisify(execFile);
+
+const MAX_COMMAND_OUTPUT_BYTES = 32 * 1024;
+const DEFAULT_COMMAND_TIMEOUT_MS = 30_000;
+const MAX_COMMAND_TIMEOUT_MS = 120_000;
+const TASK_ID_REGEX = /^[A-Za-z0-9][A-Za-z0-9_-]{2,63}$/;
+const ALLOWED_TASK_STATUSES = new Set(['completed', 'failed', 'needs_human_action']);
+
+/**
+ * 截断过长命令输出，避免响应体膨胀。
+ * @param {string} text
+ * @param {number} [maxBytes=MAX_COMMAND_OUTPUT_BYTES]
+ * @returns {{ text: string, truncated: boolean }}
+ */
+function truncateOutput(text, maxBytes = MAX_COMMAND_OUTPUT_BYTES) {
+  const buf = Buffer.from(text || '', 'utf8');
+  if (buf.byteLength <= maxBytes) {
+    return { text: text || '', truncated: false };
+  }
+  const sliced = buf.subarray(0, maxBytes).toString('utf8');
+  return {
+    text: `${sliced}\n...[输出已截断，超过 ${maxBytes} 字节]`,
+    truncated: true,
+  };
+}
+
+/**
+ * 校验 taskId 格式安全，防止路径穿越。
+ * @param {string} taskId
+ * @returns {string}
+ */
+export function assertValidTaskId(taskId) {
+  if (typeof taskId !== 'string' || !TASK_ID_REGEX.test(taskId)) {
+    throw new SecurityError('无效的 taskId 格式（仅允许 3-64 位字母、数字、下划线或短横线）', 'INVALID_TASK_ID');
+  }
+  return taskId;
+}
+
+/** MCP 工具 Schema 定义列表（供 `tools/list` 暴露） */
+export const BRIDGE_TOOL_DEFINITIONS = [
+  {
+    name: 'list_directory',
+    description: '列出白名单目录内的子文件与子目录（自动过滤敏感路径）。',
+    inputSchema: {
+      type: 'object',
+      required: ['path'],
+      properties: {
+        path: { type: 'string', description: '目标目录绝对路径' },
+        recursive: { type: 'boolean', description: '是否递归列出', default: false },
+        maxEntries: { type: 'integer', description: '最大返回条目数，默认 200', default: 200 },
+      },
+    },
+  },
+  {
+    name: 'read_file',
+    description: '读取白名单目录内指定文件的 UTF-8 内容，支持按行范围切片。',
+    inputSchema: {
+      type: 'object',
+      required: ['path'],
+      properties: {
+        path: { type: 'string', description: '目标文件绝对路径' },
+        startLine: { type: 'integer', description: '起始行号（从 1 开始）' },
+        endLine: { type: 'integer', description: '结束行号（含）' },
+      },
+    },
+  },
+  {
+    name: 'search_files',
+    description: '在白名单目录内按关键字或正则检索文件内容。',
+    inputSchema: {
+      type: 'object',
+      required: ['root', 'query'],
+      properties: {
+        root: { type: 'string', description: '检索根目录绝对路径' },
+        query: { type: 'string', description: '搜索关键字或正则表达式' },
+        isRegex: { type: 'boolean', description: '是否按正则解析 query', default: false },
+        maxResults: { type: 'integer', description: '最大命中行数，默认 100', default: 100 },
+      },
+    },
+  },
+  {
+    name: 'git_status',
+    description: '查看白名单 Git 仓库当前工作区状态。',
+    inputSchema: {
+      type: 'object',
+      required: ['cwd'],
+      properties: {
+        cwd: { type: 'string', description: 'Git 仓库根目录绝对路径' },
+      },
+    },
+  },
+  {
+    name: 'git_diff',
+    description: '查看白名单 Git 仓库的差异内容（支持 staged 与单文件过滤）。',
+    inputSchema: {
+      type: 'object',
+      required: ['cwd'],
+      properties: {
+        cwd: { type: 'string', description: 'Git 仓库根目录绝对路径' },
+        staged: { type: 'boolean', description: '是否查看暂存区差异', default: false },
+        filePath: { type: 'string', description: '可选限定单文件路径' },
+      },
+    },
+  },
+  {
+    name: 'write_file',
+    description: '写入或覆盖白名单目录内的文件（自动创建父目录，严禁写入敏感文件）。',
+    inputSchema: {
+      type: 'object',
+      required: ['path', 'content'],
+      properties: {
+        path: { type: 'string', description: '目标文件绝对路径' },
+        content: { type: 'string', description: '完整文件内容' },
+      },
+    },
+  },
+  {
+    name: 'edit_file',
+    description: '对白名单目录内文件执行精确文本替换；匹配多处且未传 replaceAll: true 时拒绝修改。',
+    inputSchema: {
+      type: 'object',
+      required: ['path', 'target', 'replacement'],
+      properties: {
+        path: { type: 'string', description: '目标文件绝对路径' },
+        target: { type: 'string', description: '待替换的精确原文片段' },
+        replacement: { type: 'string', description: '替换后的新文本' },
+        replaceAll: { type: 'boolean', description: '是否替换所有匹配项', default: false },
+      },
+    },
+  },
+  {
+    name: 'run_command',
+    description: '在白名单 cwd 内执行受安全策略约束的命令（如测试、构建、类型检查），带超时和输出截断。',
+    inputSchema: {
+      type: 'object',
+      required: ['command', 'cwd'],
+      properties: {
+        command: { type: 'string', description: '待执行的命令字符串' },
+        cwd: { type: 'string', description: '工作目录（必须在 allowedRoots 内）' },
+        timeoutMs: { type: 'integer', description: '超时时间毫秒，默认 30000，上限 120000' },
+      },
+    },
+  },
+  {
+    name: 'report_task_result',
+    description: '任务完成/失败/需人工接管时强制调用此工具，将结构化结果原子落盘至 .local/tasks/<taskId>.json。',
+    inputSchema: {
+      type: 'object',
+      required: ['taskId', 'status', 'summary'],
+      properties: {
+        taskId: { type: 'string', description: '派发指令中的唯一任务单号' },
+        status: {
+          type: 'string',
+          enum: ['completed', 'failed', 'needs_human_action'],
+          description: '任务终态',
+        },
+        summary: { type: 'string', description: '结果摘要与关键结论' },
+        modifiedFiles: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '改动文件路径列表',
+        },
+        testResults: {
+          type: 'object',
+          description: '本地命令或测试实测结果',
+        },
+        notes: { type: 'string', description: '补充说明、风险提示或未决项' },
+      },
+    },
+  },
+];
+
+/**
+ * 创建绑定动态配置读取器与 tasksDir 的 Bridge 工具执行器。
+ * @param {{ getConfig: () => object, tasksDir: string }} context
+ */
+export function createBridgeToolExecutor(context) {
+  const { getConfig, tasksDir } = context;
+
+  async function listDirectory(args) {
+    const config = getConfig();
+    const dirPath = assertAllowedPath(args?.path, config.allowedRoots);
+    const recursive = Boolean(args?.recursive);
+    const maxEntries = Math.min(Math.max(Number(args?.maxEntries) || 200, 1), 2000);
+
+    const entries = [];
+    let truncated = false;
+
+    function walk(currentDir, prefix = '') {
+      if (entries.length >= maxEntries) {
+        truncated = true;
+        return;
+      }
+      const dirents = fs.readdirSync(currentDir, { withFileTypes: true });
+      dirents.sort((a, b) => a.name.localeCompare(b.name));
+      for (const entry of dirents) {
+        if (entries.length >= maxEntries) {
+          truncated = true;
+          return;
+        }
+        if (isSensitiveSegment(entry.name)) {
+          continue;
+        }
+        const relName = prefix ? `${prefix}/${entry.name}` : entry.name;
+        const type = entry.isDirectory() ? 'directory' : entry.isFile() ? 'file' : 'other';
+        entries.push({ name: relName, type });
+        if (recursive && entry.isDirectory() && entry.name !== 'node_modules') {
+          walk(path.join(currentDir, entry.name), relName);
+        }
+      }
+    }
+
+    walk(dirPath);
+    return { path: dirPath, entries, count: entries.length, truncated };
+  }
+
+  async function readFile(args) {
+    const config = getConfig();
+    const filePath = assertAllowedPath(args?.path, config.allowedRoots);
+    const content = fs.readFileSync(filePath, 'utf8');
+    const lines = content.split(/\r?\n/);
+    const totalLines = lines.length;
+
+    const startLine = args?.startLine ? Math.max(1, Number.parseInt(args.startLine, 10)) : 1;
+    const endLine = args?.endLine ? Math.min(totalLines, Number.parseInt(args.endLine, 10)) : totalLines;
+
+    if (Number.isNaN(startLine) || Number.isNaN(endLine) || endLine < startLine) {
+      throw new Error(`无效行号范围: startLine=${args?.startLine}, endLine=${args?.endLine}`);
+    }
+
+    const slice = lines.slice(startLine - 1, endLine).join('\n');
+    return {
+      path: filePath,
+      startLine,
+      endLine,
+      totalLines,
+      content: slice,
+    };
+  }
+
+  async function searchFiles(args) {
+    const config = getConfig();
+    const rootDir = assertAllowedPath(args?.root, config.allowedRoots);
+    const query = args?.query;
+    if (typeof query !== 'string' || !query.length) {
+      throw new Error('query 必须为非空字符串');
+    }
+
+    const isRegex = Boolean(args?.isRegex);
+    const maxResults = Math.min(Math.max(Number(args?.maxResults) || 100, 1), 500);
+    const matcher = isRegex ? new RegExp(query, 'i') : null;
+    const lowerQuery = query.toLowerCase();
+
+    const matches = [];
+    let truncated = false;
+
+    function walk(currentDir) {
+      if (matches.length >= maxResults) {
+        truncated = true;
+        return;
+      }
+      const dirents = fs.readdirSync(currentDir, { withFileTypes: true });
+      for (const entry of dirents) {
+        if (matches.length >= maxResults) {
+          truncated = true;
+          return;
+        }
+        if (isSensitiveSegment(entry.name) || entry.name === 'node_modules') {
+          continue;
+        }
+        const full = path.join(currentDir, entry.name);
+        if (entry.isDirectory()) {
+          walk(full);
+        } else if (entry.isFile()) {
+          let stat;
+          try {
+            stat = fs.statSync(full);
+          } catch {
+            continue;
+          }
+          if (stat.size > 1024 * 1024) continue;
+          let text;
+          try {
+            text = fs.readFileSync(full, 'utf8');
+          } catch {
+            continue;
+          }
+          if (text.includes('\0')) continue;
+          const lines = text.split(/\r?\n/);
+          for (let i = 0; i < lines.length; i += 1) {
+            const line = lines[i];
+            const hit = matcher ? matcher.test(line) : line.toLowerCase().includes(lowerQuery);
+            if (hit) {
+              matches.push({
+                path: full,
+                line: i + 1,
+                text: line.slice(0, 300),
+              });
+              if (matches.length >= maxResults) {
+                truncated = true;
+                return;
+              }
+            }
+          }
+        }
+      }
+    }
+
+    walk(rootDir);
+    return { root: rootDir, query, matches, count: matches.length, truncated };
+  }
+
+  async function gitStatus(args) {
+    const config = getConfig();
+    const cwd = assertAllowedPath(args?.cwd, config.allowedRoots);
+    const { stdout, stderr } = await execFileAsync('git', ['status', '--short', '--branch', '--untracked-files=all'], {
+      cwd,
+      timeout: 15_000,
+      windowsHide: true,
+    });
+    return { cwd, stdout, stderr };
+  }
+
+  async function gitDiff(args) {
+    const config = getConfig();
+    const cwd = assertAllowedPath(args?.cwd, config.allowedRoots);
+    const gitArgs = ['diff'];
+    if (args?.staged) gitArgs.push('--staged');
+    if (args?.filePath) {
+      const safeFile = assertAllowedPath(args.filePath, config.allowedRoots);
+      gitArgs.push('--', safeFile);
+    }
+    const { stdout, stderr } = await execFileAsync('git', gitArgs, {
+      cwd,
+      timeout: 15_000,
+      maxBuffer: 1024 * 1024,
+      windowsHide: true,
+    });
+    const out = truncateOutput(stdout);
+    return { cwd, stdout: out.text, truncated: out.truncated, stderr };
+  }
+
+  async function writeFile(args) {
+    const config = getConfig();
+    const filePath = assertAllowedPath(args?.path, config.allowedRoots);
+    if (typeof args?.content !== 'string') {
+      throw new Error('content 必须为字符串');
+    }
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    fs.writeFileSync(filePath, args.content, 'utf8');
+    return {
+      path: filePath,
+      bytes: Buffer.byteLength(args.content, 'utf8'),
+      lines: args.content.split(/\r?\n/).length,
+      written: true,
+    };
+  }
+
+  async function editFile(args) {
+    const config = getConfig();
+    const filePath = assertAllowedPath(args?.path, config.allowedRoots);
+    const target = args?.target;
+    const replacement = args?.replacement;
+    const replaceAll = Boolean(args?.replaceAll);
+
+    if (typeof target !== 'string' || target.length === 0) {
+      throw new Error('target 必须为非空字符串');
+    }
+    if (typeof replacement !== 'string') {
+      throw new Error('replacement 必须为字符串');
+    }
+
+    const original = fs.readFileSync(filePath, 'utf8');
+    const parts = original.split(target);
+    const occurrences = parts.length - 1;
+
+    if (occurrences === 0) {
+      throw new Error('未找到匹配的 target 文本，无法执行替换');
+    }
+    if (occurrences > 1 && !replaceAll) {
+      throw new Error(`target 在文件中匹配到 ${occurrences} 处，请传入 replaceAll: true 或提供更精确的上下文`);
+    }
+
+    const updated = replaceAll
+      ? parts.join(replacement)
+      : `${parts[0]}${replacement}${original.slice(parts[0].length + target.length)}`;
+
+    fs.writeFileSync(filePath, updated, 'utf8');
+    return {
+      path: filePath,
+      occurrences,
+      replaced: replaceAll ? occurrences : 1,
+    };
+  }
+
+  async function runCommand(args) {
+    const config = getConfig();
+    const cwd = assertAllowedPath(args?.cwd, config.allowedRoots);
+    const command = assertSafeCommand(args?.command, config.extraBlockedPatterns);
+
+    const requestedTimeout = Number.parseInt(args?.timeoutMs, 10);
+    const timeoutMs = Number.isFinite(requestedTimeout)
+      ? Math.min(Math.max(requestedTimeout, 500), MAX_COMMAND_TIMEOUT_MS)
+      : DEFAULT_COMMAND_TIMEOUT_MS;
+
+    const startedAt = Date.now();
+    return await new Promise((resolve) => {
+      const child = spawn(command, {
+        cwd,
+        shell: true,
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+
+      const stdoutChunks = [];
+      const stderrChunks = [];
+      let stdoutLen = 0;
+      let stderrLen = 0;
+      let timedOut = false;
+      const capBytes = MAX_COMMAND_OUTPUT_BYTES * 2;
+
+      child.stdout.on('data', (chunk) => {
+        if (stdoutLen < capBytes) {
+          stdoutChunks.push(chunk);
+          stdoutLen += chunk.length;
+        }
+      });
+
+      child.stderr.on('data', (chunk) => {
+        if (stderrLen < capBytes) {
+          stderrChunks.push(chunk);
+          stderrLen += chunk.length;
+        }
+      });
+
+      const timer = setTimeout(() => {
+        timedOut = true;
+        try {
+          child.kill('SIGTERM');
+        } catch {
+          // 忽略终止异常
+        }
+      }, timeoutMs);
+
+      child.on('error', (err) => {
+        clearTimeout(timer);
+        resolve({
+          cwd,
+          command,
+          exitCode: -1,
+          timedOut,
+          durationMs: Date.now() - startedAt,
+          stdout: '',
+          stderr: err.message,
+          truncated: false,
+        });
+      });
+
+      child.on('close', (code) => {
+        clearTimeout(timer);
+        const rawOut = Buffer.concat(stdoutChunks).toString('utf8');
+        const rawErr = Buffer.concat(stderrChunks).toString('utf8');
+        const out = truncateOutput(rawOut);
+        const err = truncateOutput(rawErr);
+        resolve({
+          cwd,
+          command,
+          exitCode: typeof code === 'number' ? code : (timedOut ? 124 : -1),
+          timedOut,
+          durationMs: Date.now() - startedAt,
+          stdout: out.text,
+          stderr: err.text,
+          truncated: out.truncated || err.truncated,
+        });
+      });
+    });
+  }
+
+  async function reportTaskResult(args) {
+    const taskId = assertValidTaskId(args?.taskId);
+    const status = args?.status;
+    if (!ALLOWED_TASK_STATUSES.has(status)) {
+      throw new Error(`无效的任务终态 status: ${status}`);
+    }
+    const summary = args?.summary;
+    if (typeof summary !== 'string' || !summary.trim()) {
+      throw new Error('summary 必须为非空字符串');
+    }
+
+    const record = {
+      taskId,
+      status,
+      summary: summary.trim(),
+      modifiedFiles: Array.isArray(args?.modifiedFiles)
+        ? args.modifiedFiles.filter((f) => typeof f === 'string')
+        : [],
+      testResults: args?.testResults ?? null,
+      notes: typeof args?.notes === 'string' ? args.notes : '',
+      reportedAt: new Date().toISOString(),
+    };
+
+    const targetFile = path.join(tasksDir, `${taskId}.json`);
+    writeJsonAtomic(targetFile, record);
+    return {
+      saved: true,
+      taskId,
+      status,
+      taskFile: targetFile,
+      reportedAt: record.reportedAt,
+    };
+  }
+
+  const handlers = {
+    list_directory: listDirectory,
+    read_file: readFile,
+    search_files: searchFiles,
+    git_status: gitStatus,
+    git_diff: gitDiff,
+    write_file: writeFile,
+    edit_file: editFile,
+    run_command: runCommand,
+    report_task_result: reportTaskResult,
+  };
+
+  /**
+   * 按工具名执行 Bridge 工具。
+   * @param {string} toolName
+   * @param {object} args
+   */
+  return async function executeTool(toolName, args) {
+    const fn = handlers[toolName];
+    if (!fn) {
+      const err = new Error(`未知 Bridge 工具: ${toolName}`);
+      err.code = 'UNKNOWN_TOOL';
+      throw err;
+    }
+    return await fn(args || {});
+  };
+}

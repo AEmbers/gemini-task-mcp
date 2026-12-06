@@ -1,0 +1,57 @@
+# gemini-ultra-worker
+
+将 **Google AI Ultra 20x 网页端额度** 封装为受控外部子代理与本地 Streamable HTTP Bridge 的 Antigravity 插件，零外部 npm 依赖，纯 Node.js ESM 实现。
+
+## 核心能力
+
+- **受控本地 Bridge（MCP Streamable HTTP）**：提供 `list_directory`、`read_file`、`search_files`、`git_status`、`git_diff`、`write_file`、`edit_file`、`run_command` 与 `report_task_result` 9 个工程工具。
+- **纵深安全边界**：
+  - 白名单目录隔离（`assertAllowedPath`）：基于真实规范路径与父目录 `realpathSync` 校验，阻断 `../` 编码穿越、符号链接/Junction 逃逸与盘符大小写绕过；默认拦截 `.env`、`.git/`、`local.config.json`、`id_rsa`、`*.pem`、`*.key`。
+  - 高危命令拦截（`assertSafeCommand`）：阻止递归删库/删盘、`format`、`shutdown`、`mkfs`、`git push --force`、`reg delete`、`diskpart` 与写盘设备重定向。
+  - Bearer Token 恒定时间鉴权（`crypto.timingSafeEqual`）与全量工具调用审计轨迹（`.local/audit.jsonl`）。
+- **Antigravity Stdio MCP 调度与 Ego 驱动**：
+  - 暴露 `gemini_ultra_doctor`、`gemini_ultra_bridge_control`、`gemini_ultra_dispatch`、`gemini_ultra_status`、`gemini_ultra_result` 5 个工具。
+  - 内置 `maxConcurrency = 1` 并发上限锁与严格状态机（`queued -> dispatched -> running -> completed | failed | needs_human_action`）。
+  - 复用本机 Ego Lite 登录态，遇到登录页或验证码立即停止并移交人工处理。
+
+## 快速开始
+
+### 1. 部署到本机 Antigravity 插件目录
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\install-local.ps1
+```
+
+该脚本会将插件同步至 `C:\Users\Administrator\.gemini\config\plugins\gemini-ultra-worker`，自动保留已存在的 `.local\local.config.json` 与历史审计/任务数据，并写入指向部署目录的 `mcp_config.json`。
+
+### 2. 运行测试
+
+```powershell
+npm test
+```
+
+### 3. 启动本地 Bridge 与公网隧道
+
+1. 配置允许操作的工作区白名单（通过 MCP 工具 `gemini_ultra_bridge_control` 的 `configure_roots` 或编辑 `.local/local.config.json`）。
+2. 启动本地 Bridge：`npm run bridge`（或通过 `gemini_ultra_bridge_control(action="start")`）。
+3. 启动 Cloudflare Tunnel：
+   ```powershell
+   cloudflared tunnel --url http://127.0.0.1:37820
+   ```
+4. 在 `https://gemini.google.com/app` 的「关联应用」中添加 `<tunnelUrl>/mcp` 与 `.local/local.config.json` 中的 `token`（详细步骤见 [SKILL.md](skills/gemini-ultra-worker/SKILL.md)）。
+
+## 目录结构
+
+```text
+gemini-ultra-worker/
+├── src/
+│   ├── bridge/          # 配置加载、安全校验、工具实现、隧道检测与 Streamable HTTP 服务
+│   ├── dispatcher/      # 派单协议生成、任务状态机与 Ego 浏览器驱动
+│   └── mcp/             # Antigravity Stdio MCP Server
+├── rules/AGENTS.md      # 省额度调度与主控二次验收规则
+├── skills/gemini-ultra-worker/SKILL.md
+├── scripts/install-local.ps1
+├── tests/               # 属性测试（PRNG >= 120 组）与真实 HTTP/Stdio 端到端测试
+├── plugin.json
+└── mcp_config.json
+```
