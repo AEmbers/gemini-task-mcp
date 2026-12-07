@@ -1,13 +1,21 @@
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
 
-/** 默认 Ego Lite 可执行文件路径 */
-export const DEFAULT_EGO_BIN = 'C:/Users/Administrator/.local/share/ego/active_version_dir/ego-browser.exe';
+/** 默认 Ego Lite 可执行文件路径（按当前用户目录自动解析） */
+export const DEFAULT_EGO_BIN = path.join(
+  os.homedir(),
+  '.local',
+  'share',
+  'ego',
+  'active_version_dir',
+  process.platform === 'win32' ? 'ego-browser.exe' : 'ego-browser',
+);
 /** Gemini 网页端入口 */
 export const GEMINI_WEB_URL = 'https://gemini.google.com/app';
 /** 并发上限锁：同一时间仅允许 1 个活跃网页端派单任务，防止并发撞单与触发风控 */

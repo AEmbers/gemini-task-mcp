@@ -3,7 +3,7 @@
     一键将 gemini-ultra-worker 部署到本机 Antigravity 插件目录，并保留已有 .local 运行时配置与数据。
 #>
 param(
-    [string]$TargetDir = "C:\Users\Administrator\.gemini\config\plugins\gemini-ultra-worker"
+    [string]$TargetDir = (Join-Path $env:USERPROFILE ".gemini\config\plugins\gemini-ultra-worker")
 )
 
 $ErrorActionPreference = "Stop"

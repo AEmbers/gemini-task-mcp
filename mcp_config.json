@@ -3,7 +3,7 @@
     "gemini-ultra-worker": {
       "command": "node",
       "args": [
-        "C:\\Users\\Administrator\\.gemini\\config\\plugins\\gemini-ultra-worker\\src\\mcp\\server.mjs"
+        "${PLUGIN_ROOT}/src/mcp/server.mjs"
       ]
     }
   }

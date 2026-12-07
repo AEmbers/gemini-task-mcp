@@ -16,13 +16,16 @@
 
 ## 快速开始
 
-### 1. 部署到本机 Antigravity 插件目录
+### 1. 一键安装到 Antigravity 插件目录
+
+- **方式 A（推荐，Gemineko Hive / App 插件广场直装）**：打开插件广场，搜索或点击官方精选中的 **Gemini Ultra 20x 外部子代理** 一键安装，或直接粘贴仓库地址 `https://github.com/AEmbers/gemini-ultra-worker`。
+- **方式 B（手动克隆部署）**：
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\install-local.ps1
 ```
 
-该脚本会将插件同步至 `C:\Users\Administrator\.gemini\config\plugins\gemini-ultra-worker`，自动保留已存在的 `.local\local.config.json` 与历史审计/任务数据，并写入指向部署目录的 `mcp_config.json`。
+该脚本会将插件同步至 `~/.gemini/config/plugins/gemini-ultra-worker`，自动保留已存在的 `.local/local.config.json` 与历史审计/任务数据，并写入指向部署目录的 `mcp_config.json`。
 
 ### 2. 运行测试
 
