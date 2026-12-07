@@ -532,4 +532,38 @@ describe('Dispatcher 协议/状态机/并发锁属性测试与 MCP Stdio 测试'
     assert.equal(tail[14].idx, 1199);
     assert.ok(tail[14].msg.startsWith('中文日志条-1199-'));
   });
+
+  it('P8（120 组）：关联 AEmbers/gemini-ultra-worker#1 — Task 按钮轮询唤醒、fail-closed 拦截与 stdout/stderr 解析鲁棒性', () => {
+    const seed = 20261238;
+    const rng = createRng(seed);
+
+    for (let i = 0; i < 120; i += 1) {
+      const taskId = `guw_p8_${i}_${randomToken(rng, 5)}`;
+      const prompt = `@Bridge-${randomToken(rng, 4)} goal-${randomToken(rng, 6)}`;
+      const script = buildEgoDispatchScript({ taskId, prompt });
+
+      assert.ok(script.includes('for (let probeAttempt = 0; probeAttempt < 16'), `seed=${seed} case=${i} 缺少 Task 按钮轮询重试`);
+      assert.ok(script.includes('if (probeAttempt === 3)'), `seed=${seed} case=${i} 缺少输入框唤醒逻辑`);
+      assert.ok(script.includes('if (!taskModeResult.found)'), `seed=${seed} case=${i} 缺少未找到 Task 按钮时的阻断拦截`);
+
+      const handoffIdx = script.indexOf('reason: "TASK_MODE_BUTTON_NOT_FOUND"');
+      const insertIdx = script.indexOf('await page.keyboard.insertText(PAYLOAD.prompt)');
+      assert.ok(handoffIdx !== -1 && insertIdx !== -1 && handoffIdx < insertIdx, `seed=${seed} case=${i} 未在发送前阻断`);
+
+      const payload = {
+        ok: rng() > 0.3,
+        status: pick(rng, ['running', 'needs_human_action']),
+        taskId,
+        note: `中文-${randomToken(rng, 6)}`,
+      };
+      const markerLine = `__GEMINI_ULTRA_EGO_RESULT__:${JSON.stringify(payload)}`;
+      const noise = `noise-${randomToken(rng, 10)}\n__GEMINI_ULTRA_EGO_RESULT__:{broken_json\r\n`;
+      const useStderr = rng() > 0.5;
+      const out = useStderr ? 'stdout log line\n' : `${noise}${markerLine}\r\n`;
+      const err = useStderr ? `${noise}${markerLine}\r\n\r\n` : 'stderr warning\n';
+
+      const parsed = parseEgoDriverOutput(out, err);
+      assert.deepEqual(parsed, payload, `seed=${seed} case=${i} parseEgoDriverOutput 解析不一致`);
+    }
+  });
 });

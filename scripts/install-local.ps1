@@ -30,6 +30,7 @@ $ItemsToCopy = @(
     "plugin.json",
     "README.md",
     "src",
+    "tests",
     "rules",
     "skills",
     "scripts",
@@ -45,9 +46,17 @@ foreach ($Item in $ItemsToCopy) {
 
     if (Test-Path $SrcPath -PathType Container) {
         if (Test-Path $DstPath) {
-            Remove-Item -Path $DstPath -Recurse -Force
+            try {
+                Remove-Item -Path $DstPath -Recurse -Force -ErrorAction Stop
+            } catch {
+                Write-Host "[gemini-ultra-worker] 目录 $Item 正被运行进程占用，将改为原地覆盖更新文件。"
+            }
         }
-        Copy-Item -Path $SrcPath -Destination $DstPath -Recurse -Force
+        if (-not (Test-Path $DstPath)) {
+            Copy-Item -Path $SrcPath -Destination $DstPath -Recurse -Force
+        } else {
+            Copy-Item -Path (Join-Path $SrcPath "*") -Destination $DstPath -Recurse -Force
+        }
     } else {
         Copy-Item -Path $SrcPath -Destination $DstPath -Force
     }
