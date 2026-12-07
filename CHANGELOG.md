@@ -1,5 +1,12 @@
 # 更新日志 (CHANGELOG)
 
+## Unreleased
+
+### 调度规则优化 (#2)
+- 升级 `rules/AGENTS.md`：明确固定使用纯 Task 模式积极外派（覆盖 `read_only` 调研与 `read_write` 编码/重构/补测试），强化子代理强制优先路由。
+- 新增通道故障自愈闭环：遇 Bridge 未启动或隧道掉线等可修复故障时，强制先派内置 `Model: "flash"` 子代理修复通道并验活，再由网页端 Task 执行主任务，避免静默回退消耗主控额度。
+- 在 `rules/AGENTS.md` 内联 `gemini_ultra_*` Lazy MCP 常用参数速查表，消除每次派单前查 Schema 的阻力。
+
 ## v0.2.0 (2026-12-07)
 
 ### 新增功能

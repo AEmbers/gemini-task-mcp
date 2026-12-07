@@ -1,19 +1,37 @@
-# Gemini Ultra Worker 省额度调度与验收规则
+# Gemini Ultra Worker 网页端 Task 强制优先调度、自愈与验收规则
 
-当本插件启用且主控准备将耗时或大上下文工程任务分流至 **Google AI Ultra 20x 网页端子代理** 时，严格遵循以下调度与安全规范：
+本插件固定驱动 **Google AI Ultra 20x 网页端 Task 模式**（无 `chat` 分流）并通过本地受控 MCP Bridge 读写白名单代码。网页端 Task 额度充裕，**默认积极消费，严禁以“省网页端额度”或“自己顺手更快”为由静默跳过**。
 
-## 1. 优先外派场景（省额度路由）
-- **全仓/跨模块只读调研**：架构梳理、调用链追踪、多文件一致性核对，优先使用 `mode: "read_only"` 外派。
-- **长日志 / 大规模报错排查**：上万行日志归纳、堆栈聚类与根因初筛。
-- **代码 Review 与安全审阅**：Diff 审查、边界条件漏判检查、重构建议起草。
-- **单元测试与文档起草**：依据明确接口规格批量编写测试样例、README 或 API 文档初稿。
+## 1. 强制优先路由与积极外派范围
+- **子代理强制拦截**：凡准备调用 `invoke_subagent`（除专用 `browser` / `image-generator` 外），**一律强制优先检查网页端空闲槽位并派给 `gemini_ultra_dispatch`**，禁止未经检查直接回退内置子代理。
+- **默认积极外派清单（覆盖只读与读写工程任务）**：
+  - **跨文件 / 全仓调研、架构梳理、调用链追踪** → `mode: "read_only"`
+  - **独立模块开发、功能重构、修 Bug、写/补属性测试与单测** → `mode: "read_write"`
+  - **代码 Review、安全审阅、长日志排查、文档 / Changelog 起草** → 按需选 `read_only` 或 `read_write`
+- **主控分工**：主控聚焦拆单、给清上下文与验收标准，并在落盘后做最终 `git diff` 与本地测试二次验收。
+- **唯三兜底例外**（允许不走网页端 Task）：
+  1. 极简 1~2 步单文件微调或强本地交互；
+  2. 网页端并发槽已占满（`maxConcurrency = 1` 且需要多路并行）；
+  3. 经内置 `flash` 子代理尝试修复通道后仍确认为人工阻塞（如未登录 / CAPTCHA）或不可恢复的外部故障。
 
-## 2. 派单前硬性自检
-1. 先调用 `gemini_ultra_doctor` 确认本地 Bridge、公网隧道（`tunnelUrl`）、`allowedRoots` 白名单与 `ego-browser.exe` 均就绪；若尚未配置 `allowedRoots`，先通过 `gemini_ultra_bridge_control(action="configure_roots", allowedRoots=[...])` 绑定最小必要工作区根目录。
-2. 遵循并发上限锁（`maxConcurrency = 1`），严禁同时连发多个网页端任务撞单。
-3. 严禁把包含密钥、`.env` 或账号凭据的目录或文件加入上下文。
+## 2. 派单自检与通道故障自愈闭环（先修通道，再跑 Task）
+1. 派单前先调用 `gemini_ultra_doctor` 检查本地 Bridge、公网隧道（`remoteHealth`）、`allowedRoots` 白名单与当前并发槽（`concurrency.activeTasks`）。
+2. **故障严禁直接放弃回退**：
+   - 若仅当前工作区未在 `allowedRoots` 中，直接调用 `gemini_ultra_bridge_control(action="configure_roots", allowedRoots=[...])` 补齐（**务必保留原有白名单目录并追加新目录**，避免覆盖已有配置）；
+   - 若发现本地 Bridge 未启动、`cloudflared` 隧道断线或 `remoteHealth.ok !== true` 等**可修复的通道故障**，**严禁直接改用主控或内置子代理干正事**——必须**先派一个内置 `invoke_subagent(TypeName="self", Model="flash")` 子代理专职排查并修复通道**，通道恢复并通过 `gemini_ultra_doctor` 全绿验活后，再用网页端 **Task** 执行主任务。
+3. 严格遵守 `maxConcurrency = 1`，严禁连发撞单；严禁把密钥、`.env` 或凭据文件纳入上下文。
 
-## 3. 主控强制二次验收（严禁盲信结果）
+## 3. 内联 Lazy MCP 参数速查（免读 Schema 直接 `call_mcp_tool`）
+- **ServerName**：`"gemini-ultra-worker_ultra"`
+- **`gemini_ultra_doctor`**：`{}` — 验活 Bridge、隧道、白名单与并发槽。
+- **`gemini_ultra_dispatch`**：
+  - 必填：`allowedRoot`（必须在 `allowedRoots` 白名单内，如 `"D:/dev/gemineko-control"`）、`goal`（清晰具体的任务目标与约束）
+  - 常用可选：`mode`（`"read_only"` | `"read_write"`，按需传）、`contextFiles`（`string[]` 建议优先阅读文件）、`acceptanceCriteria`（`string[]` 验收清单）、`async`（`boolean`，长任务建议 `true` 立即返回 `taskId` 避免阻塞）、`waitTimeoutMs`（默认 `180000`）
+- **`gemini_ultra_status`**：`{ taskId?: string, auditLimit?: number }` — 查任务状态与审计日志。
+- **`gemini_ultra_result`**：`{ taskId: string }` — 读取 `.local/tasks/<taskId>.json` 结构化结果。
+- **`gemini_ultra_bridge_control`**：`{ action: "status" | "start" | "stop" | "audit_tail" | "configure_roots", allowedRoots?: string[], tunnelUrl?: string, bridgeDisplayName?: string, lines?: number }` — 启停 Bridge 或更新配置。
+
+## 4. 主控强制二次验收（严禁盲信结果）
 - 收到 `.local/tasks/<taskId>.json` 回传的 `completed` 状态后，**严禁直接宣称交付完成**：
   1. 主控必须在本地仓库亲自执行 `git status` 与 `git diff` 逐行核对 `modifiedFiles` 实际改动；
   2. 主控必须亲自运行对应构建或测试命令（如 `npm test` / `cargo test` / `pytest`）验证全部通过；

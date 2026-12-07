@@ -55,7 +55,7 @@ gemini-ultra-worker/
 │   ├── bridge/          # 配置加载、安全校验、工具实现、隧道检测与 Streamable HTTP 服务
 │   ├── dispatcher/      # 派单协议生成、任务状态机与 Ego 浏览器驱动
 │   └── mcp/             # Antigravity Stdio MCP Server
-├── rules/AGENTS.md      # 省额度调度与主控二次验收规则
+├── rules/AGENTS.md      # 网页端 Task 强制优先调度、通道自愈、参数速查与二次验收规则
 ├── sidecars/ultra_companion/ # Antigravity 右侧边栏审批伴侣 Sidecar 与 Web UI
 ├── skills/gemini-ultra-worker/SKILL.md
 ├── scripts/install-local.ps1
