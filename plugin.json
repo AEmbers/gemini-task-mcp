@@ -1,7 +1,7 @@
 {
   "name": "gemini-ultra-worker",
   "displayName": "Gemini Ultra 20x 外部子代理",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "将 Google AI Ultra 20x 网页端额度封装为受控外部子代理与本地 Streamable HTTP Bridge，支持白名单目录隔离、高危命令拦截、结构化审计与任务结果闭环回传。",
   "suggestedPrompts": [
     "先跑一次 gemini_ultra_doctor，检查本地 Bridge、公网隧道、白名单目录和 Ego 浏览器状态",

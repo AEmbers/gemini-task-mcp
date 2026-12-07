@@ -59,7 +59,7 @@ function buildSafeBridgeSnapshot(cfg) {
   const cleanTunnel = typeof cfg?.tunnelUrl === 'string' ? cfg.tunnelUrl.trim().replace(/\/+$/, '') : '';
   return {
     service: 'gemini-ultra-worker-bridge',
-    version: '0.1.0',
+    version: '0.2.0',
     host: cfg.host || '127.0.0.1',
     port: cfg.port || 37820,
     bridgeDisplayName: cfg.bridgeDisplayName || 'Gemini Ultra Worker Bridge',

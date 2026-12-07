@@ -9,8 +9,12 @@
   - 白名单目录隔离（`assertAllowedPath`）：基于真实规范路径与父目录 `realpathSync` 校验，阻断 `../` 编码穿越、符号链接/Junction 逃逸与盘符大小写绕过；默认拦截 `.env`、`.git/`、`local.config.json`、`id_rsa`、`*.pem`、`*.key`。
   - 高危命令拦截（`assertSafeCommand`）：阻止递归删库/删盘、`format`、`shutdown`、`mkfs`、`git push --force`、`reg delete`、`diskpart` 与写盘设备重定向。
   - Bearer Token 恒定时间鉴权（`crypto.timingSafeEqual`）与全量工具调用审计轨迹（`.local/audit.jsonl`）。
+  - 管理接口本机直连隔离（`isLocalDirectRequest`）：`/api/companion/*` 仅放行本机直连请求，拒绝携带代理转发头的远程调用。
+- **Antigravity 右侧边栏审批伴侣（Sidecar）**：
+  - 内置 `sidecars/ultra_companion` Web UI 与 SSE 实时状态流，支持按 `read` / `write` / `exec` 分类切换 `auto` / `ask` / `deny` 审批策略、会话同类放行与工作区白名单管理。
+  - 支持任务执行中途插话队列：可发送「普通补充（`supplement`）」或高优先级「转向打断（`interrupt`）」，通过后续 `tools/call` 返回结果按序送达并支持未消费撤回。
 - **Antigravity Stdio MCP 调度与 Ego 驱动**：
-  - 暴露 `gemini_ultra_doctor`、`gemini_ultra_bridge_control`、`gemini_ultra_dispatch`、`gemini_ultra_status`、`gemini_ultra_result` 5 个工具。
+  - 在 `mcp_config.json` 中以短服务名 `ultra` 注册，暴露 `gemini_ultra_doctor`、`gemini_ultra_bridge_control`、`gemini_ultra_dispatch`、`gemini_ultra_status`、`gemini_ultra_result` 5 个工具（拼接后全名不超过 64 字符）。
   - 内置 `maxConcurrency = 1` 并发上限锁与严格状态机（`queued -> dispatched -> running -> completed | failed | needs_human_action`）。
   - 复用本机 Ego Lite 登录态，遇到登录页或验证码立即停止并移交人工处理。
 
@@ -52,9 +56,15 @@ gemini-ultra-worker/
 │   ├── dispatcher/      # 派单协议生成、任务状态机与 Ego 浏览器驱动
 │   └── mcp/             # Antigravity Stdio MCP Server
 ├── rules/AGENTS.md      # 省额度调度与主控二次验收规则
+├── sidecars/ultra_companion/ # Antigravity 右侧边栏审批伴侣 Sidecar 与 Web UI
 ├── skills/gemini-ultra-worker/SKILL.md
 ├── scripts/install-local.ps1
-├── tests/               # 属性测试（PRNG >= 120 组）与真实 HTTP/Stdio 端到端测试
+├── tests/               # 7 个测试套件 / 37 项用例（含确定性属性测试与 HTTP/Stdio 端到端测试）
+├── CHANGELOG.md
 ├── plugin.json
 └── mcp_config.json
 ```
+
+## 版本记录
+
+详见 [CHANGELOG.md](CHANGELOG.md)。v0.2.0 新增右侧边栏审批伴侣 Sidecar、中途插话队列（普通补充/转向打断）、6 项冗余消除与 7 项形式化反例修复（P1–P7），并通过全部 37 项测试。

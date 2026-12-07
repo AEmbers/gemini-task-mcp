@@ -1,0 +1,33 @@
+# 更新日志 (CHANGELOG)
+
+## v0.2.0 (2026-12-07)
+
+### 新增功能
+- **Antigravity 右侧边栏审批伴侣 Sidecar（`sidecars/ultra_companion`）**：
+  - 新增 `Gemini Ultra 伴侣` Sidecar 服务与 Web UI，支持查看本地 Bridge 状态、工作区白名单 `allowedRoots` 配置、工具实时活动流（SSE）与审批历史。
+  - 新增本地审批门禁与分类权限策略（`read` / `write` / `exec` 分别配置 `auto` / `ask` / `deny`，`report_task_result` 保持 `always_allow`），支持单次批准、会话同类放行、拒绝及超时拒绝。
+  - 新增本机直连防护 `isLocalDirectRequest`：`/api/companion/*` 管理接口仅放行本机直连请求，拦截携带 `X-Forwarded-*` / `Forwarded` / `Via` 等转发头的远程访问，且不向外暴露静态 Token。
+- **任务中途插话队列（`supplement` / `interrupt`）**：
+  - 支持在任务执行期间排队发送「普通补充（`supplement`）」与「转向打断（`interrupt`）」指令，并在后续 `tools/call` 返回载荷中按序消费送达（附带 `_companion_interjections`、`_companion_note` 与 `_companion_interrupt_notice` 字段）。
+  - 支持撤回未消费插话、30 分钟默认过期清理及 50 条已消费历史上限控制。
+- **MCP 服务标识与调度优化**：
+  - 将 `mcp_config.json` 与 `scripts/install-local.ps1` 中的 MCP Server 键名缩短为 `ultra`，使宿主拼接后的工具全名控制在 64 字符以内。
+  - 优化 `readAuditTail` 大文件尾部逆向分块读取（兼容跨块多字节 UTF-8），并增强 `ego-driver` 输出标记检索（同时覆盖 `stdout` 与 `stderr`）及 Task 模式自动切换。
+
+### 安全修复与重构
+- **6 项冗余消除**：收敛 `config`、`oauth`、`security`、`server`、`tools` 与 `dispatcher` 中的重复配置归一化、路径校验、异常构造与状态处理逻辑。
+- **7 项形式化反例修复（P1–P7）**：
+  - **P1**：拦截悬空符号链接逃逸与 Windows NTFS ADS（备用数据流）敏感文件名访问。
+  - **P2**：消除 `assertSafeCommand` 带 `/g` / `/y` 正则表达式的状态化匹配误判，并扩展命令绕过变体拦截。
+  - **P3**：强化 OAuth 2.1 `scope` 白名单与 POST 一致性校验，拦截 PKCE 降级请求。
+  - **P4**：确保 `saveConfigPatch` 隔离进程环境变量覆盖，避免将临时 env 写入 `.local/local.config.json`。
+  - **P5**：对 `read_file` 行号参数执行严格正整数与起止区间校验（拒绝 `0`、负数、倒挂区间及非整数）。
+  - **P6**：加固 `ConcurrencyGuard` 整数容量与非法 `taskId` 校验、异步超时终态一致性与损坏任务 JSON 容错。
+  - **P7**：确保任务终态单调吸收，防止迟到的 `report_task_result` 覆写已结束的任务终态。
+
+### 测试验证
+- 全量自动化测试扩充至 7 个套件、37 项用例（包含确定性种子 PRNG 属性测试与真实 HTTP / Stdio 端到端测试），在 Node.js 环境下全部通过。
+
+## v0.1.0 (2026-12-07)
+
+- 初始发布受控本地 Bridge（MCP Streamable HTTP）、9 个工作区受控工程工具、Antigravity Stdio MCP 调度器、`maxConcurrency = 1` 并发锁、OAuth 2.1（PKCE S256）支持与本地部署脚本 `scripts/install-local.ps1`。

@@ -18,7 +18,7 @@ import { normalizePathForCompare, SecurityError } from './security.mjs';
 import { BRIDGE_TOOL_DEFINITIONS, createBridgeToolExecutor } from './tools.mjs';
 
 const SERVER_NAME = 'gemini-ultra-worker-bridge';
-const SERVER_VERSION = '0.1.0';
+const SERVER_VERSION = '0.2.0';
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
 const CORS_HEADERS = Object.freeze({
   'access-control-allow-origin': '*',
