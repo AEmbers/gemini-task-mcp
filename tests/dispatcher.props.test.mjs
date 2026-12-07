@@ -5,18 +5,28 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { DEFAULT_BRIDGE_CONFIG } from '../src/bridge/config.mjs';
+import { DEFAULT_BRIDGE_CONFIG, writeJsonAtomic } from '../src/bridge/config.mjs';
+import { createBridgeToolExecutor } from '../src/bridge/tools.mjs';
 import { buildTunnelLaunchSpec, validateTunnelUrl } from '../src/bridge/tunnel.mjs';
-import { buildEgoDispatchScript, ConcurrencyGuard, ConcurrencyLimitError } from '../src/dispatcher/ego-driver.mjs';
+import {
+  buildEgoDispatchScript,
+  ConcurrencyGuard,
+  ConcurrencyLimitError,
+  parseEgoDriverOutput,
+} from '../src/dispatcher/ego-driver.mjs';
 import {
   ALLOWED_TRANSITIONS,
   buildDispatchPrompt,
   canTransition,
   createTaskRecord,
   InvalidStateTransitionError,
+  readTaskBundle,
+  saveTaskMeta,
   TASK_STATES,
+  TERMINAL_STATES,
   transitionTaskState,
 } from '../src/dispatcher/protocol.mjs';
+import { createMcpServerCore, readAuditTail } from '../src/mcp/server.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -287,5 +297,239 @@ describe('Dispatcher 协议/状态机/并发锁属性测试与 MCP Stdio 测试'
       child.stdin.end();
       child.kill('SIGTERM');
     }
+  });
+
+  it('Antigravity 宿主工具拼接全名长度不超过 64 字符防回退校验', () => {
+    const pluginJson = JSON.parse(fs.readFileSync(path.join(PROJECT_ROOT, 'plugin.json'), 'utf8'));
+    const mcpConfig = JSON.parse(fs.readFileSync(path.join(PROJECT_ROOT, 'mcp_config.json'), 'utf8'));
+    const installScript = fs.readFileSync(path.join(PROJECT_ROOT, 'scripts', 'install-local.ps1'), 'utf8');
+    const serverKeys = Object.keys(mcpConfig.mcpServers || {});
+
+    assert.deepEqual(serverKeys, ['ultra']);
+    assert.ok(installScript.includes('"ultra" = @{'), 'install-local.ps1 必须使用短 server key "ultra"');
+    assert.ok(!installScript.includes('"gemini-ultra-worker" = @{'), '严禁在 install-local.ps1 回退超长 server key');
+
+    // 从 src/mcp/server.mjs 动态导入工具定义做全量长度断言
+    return import('../src/mcp/server.mjs').then(({ MCP_TOOLS }) => {
+      assert.equal(MCP_TOOLS.length, 5);
+      for (const serverKey of serverKeys) {
+        for (const tool of MCP_TOOLS) {
+          const fullName = `mcp_${pluginJson.name}_${serverKey}_${tool.name}`;
+          assert.ok(
+            fullName.length <= 64,
+            `工具全名超 64 字符上限 (${fullName.length}): ${fullName}`,
+          );
+        }
+      }
+    });
+  });
+
+  it('属性 4（120 组）：parseEgoDriverOutput 同时检索 stdout 与 stderr 中的 __GEMINI_ULTRA_EGO_RESULT__ 标记', () => {
+    const seed = 20261225;
+    const rng = createRng(seed);
+
+    for (let i = 0; i < 120; i += 1) {
+      const payload = {
+        ok: i % 3 !== 0,
+        status: pick(rng, ['running', 'needs_human_action']),
+        taskId: `guw_ego_${i}_${randomToken(rng, 5)}`,
+        note: randomToken(rng, 10),
+      };
+      const markerLine = `__GEMINI_ULTRA_EGO_RESULT__:${JSON.stringify(payload)}`;
+      const noiseA = `debug log ${randomToken(rng, 12)}\r\nwarning: ${randomToken(rng, 8)}`;
+      const noiseB = `tail info ${randomToken(rng, 10)}`;
+
+      const mode = i % 4;
+      if (mode === 0) {
+        // Windows 下 ego-browser nodejs 把 console.log 打到 stderr，stdout 为空或仅杂音
+        const parsed = parseEgoDriverOutput(noiseA, `${noiseA}\r\n${markerLine}\r\n${noiseB}`);
+        assert.deepEqual(parsed, payload, `种子 ${seed} 第 ${i} 组 stderr 标记解析失败`);
+      } else if (mode === 1) {
+        // 标准 stdout 输出（向后兼容单参数调用）
+        const parsed = parseEgoDriverOutput(`${noiseA}\n${markerLine}\n${noiseB}`);
+        assert.deepEqual(parsed, payload, `种子 ${seed} 第 ${i} 组 stdout 单参解析失败`);
+      } else if (mode === 2) {
+        // 前面存在非 JSON 碎片，紧跟合法 stderr 标记
+        const badLine = '__GEMINI_ULTRA_EGO_RESULT__:{broken_json';
+        const parsed = parseEgoDriverOutput('', `${markerLine}\n${badLine}`);
+        assert.deepEqual(parsed, payload, `种子 ${seed} 第 ${i} 组应跳过非法 JSON 碎片并解析有效标记`);
+      } else {
+        // 两者均无标记时返回 null
+        const parsed = parseEgoDriverOutput(noiseA, noiseB);
+        assert.equal(parsed, null, `种子 ${seed} 第 ${i} 组无标记应返回 null`);
+      }
+    }
+  });
+
+  it('P6（100 组）：ConcurrencyGuard 整数容量/非法 taskId、async 超时终态一致性 & 损坏 JSON 不崩溃', async () => {
+    const seed = 20261236;
+    const rng = createRng(seed);
+    const badCapacities = [0, -1, -5, NaN, Infinity, 0.5, 1.9, 2.7];
+    const invalidTaskIds = ['', '   ', null, undefined, 123, {}];
+    const corruptedJsons = ['{broken_json', '', '   ', '[1, 2,', 'undefined'];
+
+    // 1) ConcurrencyGuard 容量取整/下界 >= 1、非法 taskId 拦截与损坏 JSON 兜底（100 组）
+    for (let i = 0; i < 100; i += 1) {
+      const capInput = pick(rng, badCapacities);
+      const expectedCap = Number.isFinite(Number(capInput)) ? Math.max(1, Math.floor(Number(capInput))) : 1;
+      const g = new ConcurrencyGuard(capInput);
+      assert.equal(g.maxConcurrency, expectedCap, `seed=${seed} case=${i} maxConcurrency 规范化异常`);
+
+      const badId = pick(rng, invalidTaskIds);
+      assert.throws(
+        () => g.acquire(badId),
+        TypeError,
+        `seed=${seed} case=${i} 非法 taskId 未被拒绝: ${JSON.stringify(badId)}`,
+      );
+
+      // 损坏 JSON 的 .meta.json 与 .json 读取不得崩溃
+      const bundleDir = path.join(tempDir, 'corrupt-bundles');
+      fs.mkdirSync(bundleDir, { recursive: true });
+      const tid = `guw_bad_${i}_${randomToken(rng, 4)}`;
+      fs.writeFileSync(path.join(bundleDir, `${tid}.meta.json`), pick(rng, corruptedJsons), 'utf8');
+      fs.writeFileSync(path.join(bundleDir, `${tid}.json`), pick(rng, corruptedJsons), 'utf8');
+
+      const bundle = readTaskBundle(bundleDir, tid);
+      assert.equal(bundle.taskId, tid);
+      assert.equal(bundle.meta, null);
+      assert.equal(bundle.result, null);
+    }
+
+    // 2) async: true 超时终态一致性（100 组：分 10 批并发沙盒执行）
+    for (let batch = 0; batch < 10; batch += 1) {
+      await Promise.all(
+        Array.from({ length: 10 }, async (_, offset) => {
+          const i = batch * 10 + offset;
+          const sandboxDir = path.join(tempDir, `async-timeout-${i}`);
+          const configPath = path.join(sandboxDir, '.local', 'local.config.json');
+          const guard = new ConcurrencyGuard(1);
+          const core = createMcpServerCore({
+            projectRoot: sandboxDir,
+            configPath,
+            concurrencyGuard: guard,
+            dispatchDriver: async () => ({ ok: true, status: 'running' }),
+            minWaitTimeoutMs: 15,
+            pollIntervalMs: 5,
+          });
+
+          const resp = await core.handleJsonRpcMessage({
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'tools/call',
+            params: {
+              name: 'gemini_ultra_dispatch',
+              arguments: {
+                allowedRoot: sandboxDir,
+                goal: `异步超时测试 ${i}`,
+                async: true,
+                waitTimeoutMs: 20,
+              },
+            },
+          });
+
+          const payload = JSON.parse(resp.result.content[0].text);
+          assert.equal(payload.dispatched, true);
+          assert.equal(payload.status, TASK_STATES.RUNNING);
+
+          // 等待后台超时释放锁，并验证释放锁前 .meta.json 已落盘为终态 failed
+          const deadline = Date.now() + 2000;
+          while (guard.isLocked() && Date.now() < deadline) {
+            await new Promise((r) => setTimeout(r, 10));
+          }
+          assert.equal(guard.isLocked(), false, `case=${i} 超时后并发锁未释放`);
+
+          const tasksDir = path.join(sandboxDir, '.local', 'tasks');
+          const bundle = readTaskBundle(tasksDir, payload.taskId);
+          assert.equal(bundle.meta?.status, TASK_STATES.FAILED, `case=${i} async 超时未落盘终态 failed`);
+          assert.equal(bundle.meta?.lastReason, 'async_wait_timeout');
+        }),
+      );
+    }
+  });
+
+  it('P7（100 组）：终态单调吸收性与迟到 report_task_result 防覆写', async () => {
+    const seed = 20261237;
+    const rng = createRng(seed);
+    const terminalList = Array.from(TERMINAL_STATES);
+
+    const p7Root = path.join(tempDir, 'p7-monotonic');
+    const configPath = path.join(p7Root, '.local', 'local.config.json');
+    const tasksDir = path.join(p7Root, '.local', 'tasks');
+    fs.mkdirSync(tasksDir, { recursive: true });
+
+    const executor = createBridgeToolExecutor({
+      getConfig: () => ({ allowedRoots: [p7Root] }),
+      tasksDir,
+    });
+    const core = createMcpServerCore({
+      projectRoot: p7Root,
+      configPath,
+    });
+
+    for (let i = 0; i < 100; i += 1) {
+      const taskId = `guw_p7_${i}_${randomToken(rng, 5)}`;
+      const initialTerminal = pick(rng, terminalList);
+      const lateStatus = pick(rng, terminalList);
+
+      let rec = createTaskRecord({
+        taskId,
+        allowedRoot: p7Root,
+        goal: `终态不可逆验证 ${i}`,
+      });
+      rec = transitionTaskState(rec, TASK_STATES.DISPATCHED, 'dispatched');
+      rec = transitionTaskState(rec, TASK_STATES.RUNNING, 'running');
+      rec = transitionTaskState(rec, initialTerminal, 'settled');
+      saveTaskMeta(tasksDir, rec);
+
+      // 迟到 report_task_result 试图覆写已有终态，必须拒绝
+      await assert.rejects(
+        () => executor('report_task_result', {
+          taskId,
+          status: lateStatus,
+          summary: `迟到回传 ${i}`,
+        }),
+        (err) => err.code === 'TASK_ALREADY_TERMINAL',
+        `seed=${seed} case=${i} 终态 (${initialTerminal}) 被迟到回传 (${lateStatus}) 覆写`,
+      );
+
+      // 即使存在历史冲突的 .json，handleStatus 仍必须以 .meta.json 的终态为准（单调不可逆）
+      const conflictingStatus = terminalList.find((s) => s !== initialTerminal);
+      writeJsonAtomic(path.join(tasksDir, `${taskId}.json`), {
+        taskId,
+        status: conflictingStatus,
+        summary: 'conflicting result',
+      });
+
+      const statusRes = await core.handleJsonRpcMessage({
+        jsonrpc: '2.0',
+        id: i + 10,
+        method: 'tools/call',
+        params: {
+          name: 'gemini_ultra_status',
+          arguments: { taskId },
+        },
+      });
+      const statusPayload = JSON.parse(statusRes.result.content[0].text);
+      assert.equal(
+        statusPayload.status,
+        initialTerminal,
+        `seed=${seed} case=${i} handleStatus 终态被逆转: 期望 ${initialTerminal}, 实际 ${statusPayload.status}`,
+      );
+    }
+  });
+
+  it('readAuditTail 尾部按块逆向读取大文件末尾 N 条记录（含跨块多字节 UTF-8）', () => {
+    const bigAuditPath = path.join(tempDir, 'big-audit.jsonl');
+    const lines = [];
+    for (let i = 0; i < 1200; i += 1) {
+      lines.push(JSON.stringify({ idx: i, msg: `中文日志条-${i}-${'测试'.repeat(20)}` }));
+    }
+    fs.writeFileSync(bigAuditPath, `${lines.join('\n')}\n`, 'utf8');
+
+    const tail = readAuditTail(bigAuditPath, 15);
+    assert.equal(tail.length, 15);
+    assert.equal(tail[0].idx, 1185);
+    assert.equal(tail[14].idx, 1199);
+    assert.ok(tail[14].msg.startsWith('中文日志条-1199-'));
   });
 });

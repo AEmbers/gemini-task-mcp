@@ -1,6 +1,6 @@
 {
   "mcpServers": {
-    "gemini-ultra-worker": {
+    "ultra": {
       "command": "node",
       "args": [
         "${PLUGIN_ROOT}/src/mcp/server.mjs"

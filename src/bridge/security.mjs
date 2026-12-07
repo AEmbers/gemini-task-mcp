@@ -17,13 +17,13 @@ export class SecurityError extends Error {
 
 /** 默认高危命令正则拦截规则 */
 const DEFAULT_BLOCKED_COMMAND_PATTERNS = [
-  // Linux/macOS 根目录或家目录递归强删
-  { name: 'rm_root_or_home', regex: /(?:(?:^|[;&|()])\s*|\s)rm\s+(?:-[^\n]*[rf][^\n]*\s+|--recursive\b[^\n]*\s+|--force\b[^\n]*\s+)*(?:\/(?:\*|\s|$)|~(?:\/|\s|$)|\$HOME\b|\$\{HOME\}|[A-Za-z]:[\\/]+(?:\*|\s|$)|\.\.(?:[\\/]|$))/i },
-  { name: 'rm_rf_root_flags_after', regex: /\brm\s+(?:\/|~|\$HOME)\b[^\n]*(?:-rf|-fr|-r\s+-f|-f\s+-r|--recursive)/i },
+  // Linux/macOS 根目录或家目录递归强删（含多斜杠、引号包裹、后置参数等变体）
+  { name: 'rm_root_or_home', regex: /(?:(?:^|[;&|()])\s*|\s)rm\s+(?:-[^\n;|&]*\s+|--[a-z0-9-]+\s+)*["']?(?:\/+(?:\*)?|(?:~|\$\{HOME\}|\$HOME)(?:[\\/]+\*?)?|[A-Za-z]:[\\/]+(?:\*)?|\.\.(?:[\\/].*)?)["']?(?=\s|[;&|)]|$)/i },
+  { name: 'rm_rf_root_flags_after', regex: /\brm\s+["']?(?:\/+(?:\*)?|~(?:[\\/]+\*?)?|\$HOME|\$\{HOME\})["']?\s+[^;\n|&]*(?:-rf|-fr|-r\s+-f|-f\s+-r|--recursive)/i },
   // Windows 递归强删与目录清空
   { name: 'win_del_sq_root', regex: /\b(?:del|erase)\b[^\n]*\/s[^\n]*\/q|\b(?:del|erase)\b[^\n]*\/q[^\n]*\/s/i },
   { name: 'win_rd_sq', regex: /\b(?:rd|rmdir)\b[^\n]*\/s[^\n]*\/q|\b(?:rd|rmdir)\b[^\n]*\/q[^\n]*\/s/i },
-  { name: 'ps_remove_item_root', regex: /\bRemove-Item\b[^\n]*(?:-Recurse|-Force)[^\n]*(?:[A-Za-z]:[\\/]+(?:\*|\s|$)|~|\/(?:\s|$))/i },
+  { name: 'ps_remove_item_root', regex: /\b(?:Remove-Item|ri)\b(?=[^;\n|&]*\s-(?:Recurse|Force|r|fo)\b)(?=[^;\n|&]*(?:\s|=)["']?(?:[A-Za-z]:[\\/]+(?:\*)?|~(?:[\\/]+\*?)?|\/+(?:\*)?)["']?(?=\s|[;&|)]|$))/i },
   // 磁盘格式化、分区与擦除
   { name: 'format_drive', regex: /(?:^|[;&|()])\s*format(?:\.com|\.exe)?(?:\s+[A-Za-z]:|\s+\/[a-z])/i },
   { name: 'format_volume', regex: /\b(?:Format-Volume|Clear-Disk|Initialize-Disk)\b/i },
@@ -33,8 +33,8 @@ const DEFAULT_BLOCKED_COMMAND_PATTERNS = [
   { name: 'cipher_wipe', regex: /\bcipher\s+\/w:/i },
   // 关机重启
   { name: 'shutdown_cmd', regex: /(?:^|[;&|()])\s*(?:shutdown|reboot|poweroff|halt|Stop-Computer|Restart-Computer)\b/i },
-  // Git 强制推送与破坏性历史改写
-  { name: 'git_push_force', regex: /\bgit\s+push\b[^\n]*(?:--force(?:-with-lease)?|\s-f(?:\s|$))/i },
+  // Git 强制推送与破坏性历史改写（含 -f;cmd 与 +refspec 强推）
+  { name: 'git_push_force', regex: /\bgit\s+push\b[^;\n|&]*(?:--force(?:-with-lease)?\b|\s-f(?=\s|[;&|)]|$)|\s\+(?:HEAD\b|[A-Za-z0-9_./-]+(?::[^\s;&|()]*)?))/i },
   // 注册表删除
   { name: 'reg_delete', regex: /\breg(?:\.exe)?\s+delete\b/i },
   // 重定向写物理盘或块设备
@@ -47,6 +47,45 @@ const DEFAULT_BLOCKED_COMMAND_PATTERNS = [
   { name: 'chmod_chown_root', regex: /\b(?:chmod|chown)\b[^\n]*\s-R\s+[^\n]*\s\/(?:\s|$)/i },
 ];
 
+const MAX_SYMLINK_DEPTH = 40;
+const MAX_CACHED_PATTERNS = 512;
+/** @type {Map<string, RegExp>} */
+const compiledPatternCache = new Map();
+/** @type {WeakMap<RegExp, RegExp>} */
+const statelessRegExpCache = new WeakMap();
+
+/**
+ * 获取去除 /g 与 /y 状态标志的只读正则副本（不修改原 RegExp 对象）。
+ * @param {RegExp} re
+ * @returns {RegExp}
+ */
+function toStatelessRegExp(re) {
+  if (!re.global && !re.sticky) return re;
+  let cached = statelessRegExpCache.get(re);
+  if (!cached) {
+    cached = new RegExp(re.source, re.flags.replace(/[gy]/g, ''));
+    statelessRegExpCache.set(re, cached);
+  }
+  return cached;
+}
+
+/**
+ * 从缓存获取字符串模式编译后的正则对象。
+ * @param {string} pattern
+ * @returns {RegExp}
+ */
+function getCompiledStringPattern(pattern) {
+  let cached = compiledPatternCache.get(pattern);
+  if (!cached) {
+    if (compiledPatternCache.size >= MAX_CACHED_PATTERNS) {
+      compiledPatternCache.clear();
+    }
+    cached = new RegExp(pattern, 'i');
+    compiledPatternCache.set(pattern, cached);
+  }
+  return cached;
+}
+
 /**
  * 归一化 Windows 盘符大小写与斜杠（仅用于路径安全边界比对，保留原始结构语义）。
  * @param {string} targetPath
@@ -55,7 +94,6 @@ const DEFAULT_BLOCKED_COMMAND_PATTERNS = [
 export function normalizePathForCompare(targetPath) {
   let normalized = path.resolve(targetPath);
   if (process.platform === 'win32') {
-    normalized = normalized.replace(/^([a-z]):/, (_, drive) => `${drive.toUpperCase()}:`);
     normalized = normalized.toLowerCase();
   }
   // 去除非根目录末尾斜杠
@@ -65,33 +103,67 @@ export function normalizePathForCompare(targetPath) {
   return normalized;
 }
 
+function stripWinExtendedPrefix(target) {
+  if (process.platform === 'win32' && target.startsWith('\\\\?\\') && !target.startsWith('\\\\?\\UNC\\')) {
+    return target.slice(4);
+  }
+  return target;
+}
+
 /**
- * 尽量解析已存在最深祖先目录的真实路径（`fs.realpathSync`），
- * 再拼接尚未创建的尾部路径段，防止通过符号链接或 Windows Junction 逃逸白名单根目录。
+ * 逐级使用 `lstatSync` 检测符号链接（含悬空符号链接与 Windows Junction）并递归追踪目标，
+ * 再解析已存在最深祖先目录的真实路径并拼接尚未创建的尾部路径段，防止任何符号链接逃逸白名单根目录。
  * @param {string} rawPath
+ * @param {number} [depth=0]
  * @returns {string}
  */
-export function resolveCanonicalWithMissingTail(rawPath) {
-  let current = path.resolve(rawPath);
-  const missingSegments = [];
+export function resolveCanonicalWithMissingTail(rawPath, depth = 0) {
+  if (depth > MAX_SYMLINK_DEPTH) {
+    throw new SecurityError('符号链接解析层级过深，可能存在循环引用', 'PATH_SYMLINK_LOOP');
+  }
 
-  while (!fs.existsSync(current)) {
-    const parent = path.dirname(current);
-    if (parent === current) {
+  const resolved = path.resolve(rawPath);
+  const parsed = path.parse(resolved);
+  const root = parsed.root;
+  const rest = resolved.slice(root.length);
+  const segments = rest.split(/[\\/]+/).filter(Boolean);
+
+  let current = root;
+  let missingStartIdx = segments.length;
+
+  for (let i = 0; i < segments.length; i += 1) {
+    const candidate = path.join(current, segments[i]);
+    let stat;
+    try {
+      stat = fs.lstatSync(candidate);
+    } catch {
+      missingStartIdx = i;
       break;
     }
-    missingSegments.unshift(path.basename(current));
-    current = parent;
+
+    if (stat.isSymbolicLink()) {
+      const rawTarget = stripWinExtendedPrefix(fs.readlinkSync(candidate));
+      const resolvedTarget = path.resolve(path.dirname(candidate), rawTarget);
+      const remaining = segments.slice(i + 1);
+      const nextPath = remaining.length > 0
+        ? path.join(resolvedTarget, ...remaining)
+        : resolvedTarget;
+      return resolveCanonicalWithMissingTail(nextPath, depth + 1);
+    }
+
+    current = candidate;
   }
 
   let realBase = current;
-  if (fs.existsSync(current)) {
+  try {
     realBase = fs.realpathSync(current);
+  } catch {
+    // 根路径不可访问时保留 current
   }
 
   let combined = realBase;
-  for (const seg of missingSegments) {
-    combined = path.join(combined, seg);
+  for (let i = missingStartIdx; i < segments.length; i += 1) {
+    combined = path.join(combined, segments[i]);
   }
 
   if (process.platform === 'win32') {
@@ -137,16 +209,23 @@ function assertNoEncodedTraversal(rawPath) {
  * @returns {boolean}
  */
 export function isSensitiveSegment(segment) {
-  if (!segment) return false;
-  const lower = segment.toLowerCase();
+  if (!segment || typeof segment !== 'string') return false;
+  // 剥离 Windows NTFS 备用数据流 (ADS) 后缀及尾部点号/空格后再匹配
+  const stripped = segment.split(':')[0].replace(/[. ]+$/, '');
+  if (!stripped) return false;
+  const lower = stripped.toLowerCase();
 
   if (lower === '.git') return true;
   if (lower === '.env' || lower.startsWith('.env.')) return true;
   if (lower === 'local.config.json' || lower === 'oauth-store.json') return true;
-  if (lower === 'id_rsa' || lower.startsWith('id_rsa.') || lower === 'id_ed25519' || lower.startsWith('id_ed25519.')) {
+  if (
+    lower === 'id_rsa' || lower.startsWith('id_rsa.')
+    || lower === 'id_ed25519' || lower.startsWith('id_ed25519.')
+    || lower.startsWith('id_ecdsa')
+    || lower.startsWith('id_dsa')
+  ) {
     return true;
   }
-  if (lower === 'id_ecdsa' || lower === 'id_dsa') return true;
   if (lower.endsWith('.pem') || lower.endsWith('.key') || lower.endsWith('.p12') || lower.endsWith('.pfx')) {
     return true;
   }
@@ -233,11 +312,12 @@ export function assertSafeCommand(command, extraBlockedPatterns = []) {
     for (const pattern of extraBlockedPatterns) {
       if (!pattern) continue;
       if (pattern instanceof RegExp) {
-        if (pattern.test(command)) {
+        const re = toStatelessRegExp(pattern);
+        if (re.test(command)) {
           throw new SecurityError(`命令命中自定义拦截规则 (${pattern.source})`, 'COMMAND_CUSTOM_BLOCKED');
         }
       } else if (typeof pattern === 'string' && pattern.trim()) {
-        const re = new RegExp(pattern, 'i');
+        const re = getCompiledStringPattern(pattern);
         if (re.test(command)) {
           throw new SecurityError(`命令命中自定义拦截规则 (${pattern})`, 'COMMAND_CUSTOM_BLOCKED');
         }

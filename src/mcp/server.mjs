@@ -181,20 +181,66 @@ async function probeLocalBridge(host, port, timeoutMs = 2000) {
 }
 
 /**
- * 读取 `.local/audit.jsonl` 末尾 N 条结构化记录。
+ * 从 `.local/audit.jsonl` 文件尾部按块（32KB 起步按需倍增）逆向读取末尾 N 条结构化记录，
+ * 避免大日志文件全量读入内存。
  */
-function readAuditTail(auditLogPath, limit = 20) {
-  if (!fs.existsSync(auditLogPath)) return [];
-  const raw = fs.readFileSync(auditLogPath, 'utf8');
-  const lines = raw.split(/\r?\n/).filter((l) => l.trim().length > 0);
-  const sliced = lines.slice(-Math.max(1, Math.min(limit, 200)));
-  return sliced.map((line) => {
-    try {
-      return JSON.parse(line);
-    } catch {
-      return { raw: line };
+export function readAuditTail(auditLogPath, limit = 20) {
+  const safeLimit = Math.max(1, Math.min(Number(limit) || 20, 200));
+  let stat;
+  try {
+    stat = fs.statSync(auditLogPath);
+  } catch {
+    return [];
+  }
+  if (!stat.isFile() || stat.size === 0) {
+    return [];
+  }
+
+  const fd = fs.openSync(auditLogPath, 'r');
+  try {
+    let pos = stat.size;
+    let chunkSize = 32 * 1024;
+    const chunks = [];
+    let selectedLines = [];
+
+    while (pos > 0) {
+      const readLen = Math.min(chunkSize, pos);
+      const start = pos - readLen;
+      const buf = Buffer.allocUnsafe(readLen);
+      fs.readSync(fd, buf, 0, readLen, start);
+      chunks.unshift(buf);
+      pos = start;
+
+      const text = Buffer.concat(chunks).toString('utf8');
+      let searchText = text;
+      if (pos > 0) {
+        const firstNl = text.indexOf('\n');
+        if (firstNl === -1) {
+          chunkSize = Math.min(chunkSize * 2, 1024 * 1024);
+          continue;
+        }
+        searchText = text.slice(firstNl + 1);
+      }
+
+      const nonEmptyLines = searchText.split(/\r?\n/).filter((l) => l.trim().length > 0);
+      if (nonEmptyLines.length >= safeLimit || pos === 0) {
+        selectedLines = nonEmptyLines.slice(-safeLimit);
+        break;
+      }
+
+      chunkSize = Math.min(chunkSize * 2, 1024 * 1024);
     }
-  });
+
+    return selectedLines.map((line) => {
+      try {
+        return JSON.parse(line);
+      } catch {
+        return { raw: line };
+      }
+    });
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 
 /**
@@ -220,6 +266,13 @@ export function createMcpServerCore(options = {}) {
   const projectRoot = options.projectRoot || PROJECT_ROOT;
   const configPath = options.configPath;
   const guard = options.concurrencyGuard || new ConcurrencyGuard(1);
+  const dispatchDriver = typeof options.dispatchDriver === 'function' ? options.dispatchDriver : dispatchViaEgoBrowser;
+  const minWaitTimeoutMs = Number.isFinite(options.minWaitTimeoutMs) && options.minWaitTimeoutMs > 0
+    ? options.minWaitTimeoutMs
+    : 1000;
+  const pollIntervalMs = Number.isFinite(options.pollIntervalMs) && options.pollIntervalMs > 0
+    ? options.pollIntervalMs
+    : 1500;
 
   async function handleDoctor(args = {}) {
     const { config, paths } = loadOrInitConfig({ projectRoot, configPath });
@@ -403,7 +456,7 @@ export function createMcpServerCore(options = {}) {
     const mode = args?.mode === 'read_write' ? 'read_write' : 'read_only';
     const isAsync = Boolean(args?.async);
     const dryRun = Boolean(args?.dryRun);
-    const waitTimeoutMs = Math.min(Math.max(Number(args?.waitTimeoutMs) || 180_000, 1000), 600_000);
+    const waitTimeoutMs = Math.min(Math.max(Number(args?.waitTimeoutMs) || 180_000, minWaitTimeoutMs), 600_000);
 
     // 创建任务记录（queued）并申请并发锁
     let record = createTaskRecord({
@@ -440,7 +493,7 @@ export function createMcpServerCore(options = {}) {
       record = transitionTaskState(record, TASK_STATES.DISPATCHED, 'prompt_built');
       saveTaskMeta(paths.tasksDir, record);
 
-      const driverRes = await dispatchViaEgoBrowser({
+      const driverRes = await dispatchDriver({
         taskId: record.taskId,
         prompt,
         egoScriptsDir: paths.egoScriptsDir,
@@ -472,17 +525,32 @@ export function createMcpServerCore(options = {}) {
         if (dryRun) {
           releaseGuard();
         } else {
-          // 后台监听结果落盘后再释放并发锁，避免并发撞单
-          void waitForTaskResultFile(paths.tasksDir, record.taskId, waitTimeoutMs).then((res) => {
-            if (res && TERMINAL_STATES.has(res.status)) {
+          // 后台监听结果落盘；若超时则先将 .meta.json 推进到终态 failed 再释放并发锁
+          void waitForTaskResultFile(paths.tasksDir, record.taskId, waitTimeoutMs, pollIntervalMs)
+            .then((res) => {
               const latest = readTaskBundle(paths.tasksDir, record.taskId).meta || record;
-              if (!TERMINAL_STATES.has(latest.status)) {
-                saveTaskMeta(paths.tasksDir, transitionTaskState(latest, res.status, 'bridge_reported'));
+              if (TERMINAL_STATES.has(latest.status)) {
+                return;
               }
-            }
-          }).finally(() => {
-            releaseGuard();
-          });
+              if (res && TERMINAL_STATES.has(res.status)) {
+                saveTaskMeta(paths.tasksDir, transitionTaskState(latest, res.status, 'bridge_reported'));
+              } else {
+                saveTaskMeta(paths.tasksDir, transitionTaskState(latest, TASK_STATES.FAILED, 'async_wait_timeout'));
+              }
+            })
+            .catch(() => {
+              try {
+                const latest = readTaskBundle(paths.tasksDir, record.taskId).meta || record;
+                if (!TERMINAL_STATES.has(latest.status)) {
+                  saveTaskMeta(paths.tasksDir, transitionTaskState(latest, TASK_STATES.FAILED, 'async_wait_error'));
+                }
+              } catch {
+                // 忽略兜底状态落盘异常
+              }
+            })
+            .finally(() => {
+              releaseGuard();
+            });
         }
 
         return mcpTextResult({
@@ -497,7 +565,7 @@ export function createMcpServerCore(options = {}) {
       }
 
       // 同步等待 .local/tasks/<taskId>.json 落盘
-      const result = await waitForTaskResultFile(paths.tasksDir, record.taskId, waitTimeoutMs);
+      const result = await waitForTaskResultFile(paths.tasksDir, record.taskId, waitTimeoutMs, pollIntervalMs);
       if (!result) {
         record = transitionTaskState(record, TASK_STATES.FAILED, 'wait_timeout');
         saveTaskMeta(paths.tasksDir, record);
@@ -542,7 +610,10 @@ export function createMcpServerCore(options = {}) {
 
     if (args?.taskId) {
       const bundle = readTaskBundle(paths.tasksDir, args.taskId);
-      const effectiveStatus = bundle.result?.status || bundle.meta?.status || 'unknown';
+      const metaStatus = bundle.meta?.status;
+      const effectiveStatus = TERMINAL_STATES.has(metaStatus)
+        ? metaStatus
+        : (bundle.result?.status || metaStatus || 'unknown');
       return mcpTextResult({
         taskId: bundle.taskId,
         status: effectiveStatus,

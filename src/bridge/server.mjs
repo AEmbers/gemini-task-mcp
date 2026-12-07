@@ -3,14 +3,18 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { loadOrInitConfig } from './config.mjs';
+import {
+  attachInterjectionsToResult,
+  createCompanionManager,
+} from './companion.mjs';
+import { loadOrInitConfig, saveConfigPatch } from './config.mjs';
 import {
   buildAuthorizationServerMetadata,
   buildProtectedResourceMetadata,
   createOAuthManager,
   OAuthError,
 } from './oauth.mjs';
-import { SecurityError } from './security.mjs';
+import { normalizePathForCompare, SecurityError } from './security.mjs';
 import { BRIDGE_TOOL_DEFINITIONS, createBridgeToolExecutor } from './tools.mjs';
 
 const SERVER_NAME = 'gemini-ultra-worker-bridge';
@@ -51,6 +55,64 @@ export function verifyBearerHeader(authHeader, expectedToken) {
   const expectedDigest = crypto.createHash('sha256').update(expectedToken, 'utf8').digest();
   const providedDigest = crypto.createHash('sha256').update(provided, 'utf8').digest();
   return crypto.timingSafeEqual(expectedDigest, providedDigest);
+}
+
+const FORBIDDEN_FORWARD_HEADERS = new Set([
+  'x-forwarded-for',
+  'x-forwarded-host',
+  'cf-connecting-ip',
+]);
+const ALLOWED_LOCAL_REMOTE_ADDRS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
+const COMPANION_APPROVAL_RESOLVE_RE = /^\/api\/companion\/approvals\/([^/]+)\/resolve$/;
+const COMPANION_INTERJECT_WITHDRAW_RE = /^\/api\/companion\/interject\/([^/]+)$/;
+const ensuredAuditDirs = new Set();
+
+/**
+ * 校验请求是否为本机直连（严禁经由反向代理或公网隧道访问本地伴侣管理接口）。
+ * 仅允许 `remoteAddress` 为 `127.0.0.1` / `::1` / `::ffff:127.0.0.1`
+ * 且请求头绝对不含 `x-forwarded-for`、`x-forwarded-host`、`cf-connecting-ip`。
+ * @param {http.IncomingMessage | { socket?: { remoteAddress?: string }, connection?: { remoteAddress?: string }, headers?: Record<string, unknown> }} req
+ * @returns {boolean}
+ */
+export function isLocalDirectRequest(req) {
+  const remote = String(req?.socket?.remoteAddress || req?.connection?.remoteAddress || '')
+    .trim()
+    .toLowerCase();
+  if (!ALLOWED_LOCAL_REMOTE_ADDRS.has(remote)) {
+    return false;
+  }
+
+  const headers = req?.headers;
+  if (headers && typeof headers === 'object') {
+    for (const key of Object.keys(headers)) {
+      const lower = key.toLowerCase();
+      if (FORBIDDEN_FORWARD_HEADERS.has(lower) && headers[key] !== undefined) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+/**
+ * 对管理接口构造安全脱敏的 Bridge 状态摘要（严禁包含明文 token）。
+ * @param {object} cfg
+ * @param {number} actualPort
+ * @returns {object}
+ */
+function buildSafeBridgeInfo(cfg, actualPort) {
+  const cleanTunnel = typeof cfg?.tunnelUrl === 'string' ? cfg.tunnelUrl.trim().replace(/\/+$/, '') : '';
+  return {
+    service: SERVER_NAME,
+    version: SERVER_VERSION,
+    host: cfg.host,
+    port: actualPort,
+    bridgeDisplayName: cfg.bridgeDisplayName,
+    allowedRoots: Array.isArray(cfg.allowedRoots) ? [...cfg.allowedRoots] : [],
+    tunnelUrl: cleanTunnel,
+    mcpEndpoint: cleanTunnel ? `${cleanTunnel}/mcp` : '',
+    tokenConfigured: Boolean(cfg.token),
+  };
 }
 
 /**
@@ -102,8 +164,23 @@ export function summarizeToolArgs(toolName, args = {}) {
  * @param {object} entry
  */
 export function appendAuditLog(auditLogPath, entry) {
-  fs.mkdirSync(path.dirname(auditLogPath), { recursive: true });
-  fs.appendFileSync(auditLogPath, `${JSON.stringify(entry)}\n`, 'utf8');
+  const dir = path.dirname(auditLogPath);
+  const line = `${JSON.stringify(entry)}\n`;
+  if (!ensuredAuditDirs.has(dir)) {
+    fs.mkdirSync(dir, { recursive: true });
+    ensuredAuditDirs.add(dir);
+  }
+  try {
+    fs.appendFileSync(auditLogPath, line, 'utf8');
+  } catch (err) {
+    if (err?.code === 'ENOENT') {
+      fs.mkdirSync(dir, { recursive: true });
+      ensuredAuditDirs.add(dir);
+      fs.appendFileSync(auditLogPath, line, 'utf8');
+    } else {
+      throw err;
+    }
+  }
 }
 
 /**
@@ -135,6 +212,16 @@ function sendJson(res, statusCode, payload, extraHeaders = {}) {
     'content-type': 'application/json; charset=utf-8',
     'cache-control': 'no-store',
     ...CORS_HEADERS,
+    ...extraHeaders,
+  });
+  res.end(body);
+}
+
+function sendLocalJson(res, statusCode, payload, extraHeaders = {}) {
+  const body = JSON.stringify(payload);
+  res.writeHead(statusCode, {
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'no-store',
     ...extraHeaders,
   });
   res.end(body);
@@ -212,15 +299,42 @@ export async function createBridgeServer(options = {}) {
     getConfig: getEffectiveConfig,
   });
 
+  const companion = createCompanionManager({
+    initialPolicies: options.toolPolicies || loaded.config.toolPolicies,
+    approvalTimeoutMs: options.approvalTimeoutMs,
+    interjectionTtlMs: options.interjectionTtlMs,
+    now: options.now,
+    savePolicies(nextPolicies) {
+      saveConfigPatch(
+        { toolPolicies: nextPolicies },
+        { projectRoot: options.projectRoot, configPath: options.configPath },
+      );
+    },
+  });
+
+  const sseClients = new Set();
   const sessions = new Set();
   let actualPort = loaded.config.port;
+  let cachedStaticToken = '';
+  /** @type {Buffer | null} */
+  let cachedStaticTokenDigest = null;
 
   function isAuthorizedRequest(req, cfg) {
-    if (verifyBearerHeader(req.headers.authorization, cfg.token)) {
-      return true;
-    }
     const provided = extractBearerToken(req.headers.authorization);
     if (!provided) return false;
+
+    const expected = cfg?.token;
+    if (typeof expected === 'string' && expected.length > 0) {
+      if (expected !== cachedStaticToken || !cachedStaticTokenDigest) {
+        cachedStaticToken = expected;
+        cachedStaticTokenDigest = crypto.createHash('sha256').update(expected, 'utf8').digest();
+      }
+      const providedDigest = crypto.createHash('sha256').update(provided, 'utf8').digest();
+      if (crypto.timingSafeEqual(cachedStaticTokenDigest, providedDigest)) {
+        return true;
+      }
+    }
+
     return oauth.verifyAccessToken(provided);
   }
 
@@ -276,28 +390,44 @@ export async function createBridgeServer(options = {}) {
     if (method === 'tools/call') {
       const toolName = params?.name;
       const toolArgs = params?.arguments || {};
+      const argsSummary = summarizeToolArgs(toolName, toolArgs);
       const startedAt = Date.now();
       let blocked = false;
       let blockedReason = '';
       let status = 'ok';
 
       try {
-        const result = await executeTool(toolName, toolArgs);
+        await companion.checkAndAwaitApproval(toolName, argsSummary);
+        const rawResult = await executeTool(toolName, toolArgs);
+        const delivered = companion.consumePendingInterjections();
+        const finalResult = attachInterjectionsToResult(rawResult, delivered);
+        const durationMs = Date.now() - startedAt;
+
         appendAuditLog(paths.auditLogPath, {
           timestamp: new Date().toISOString(),
           tool: toolName,
-          args: summarizeToolArgs(toolName, toolArgs),
-          durationMs: Date.now() - startedAt,
+          args: argsSummary,
+          durationMs,
           blocked: false,
           status: 'ok',
+          ...(delivered.length > 0 ? { interjectionsDeliveredCount: delivered.length } : {}),
         });
+        companion.recordActivity({
+          toolName,
+          argsSummary,
+          durationMs,
+          status: 'ok',
+          blocked: false,
+          interjectionsDeliveredCount: delivered.length,
+        });
+
         return {
           status: 200,
           body: {
             jsonrpc: '2.0',
             id,
             result: {
-              content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
+              content: [{ type: 'text', text: JSON.stringify(finalResult, null, 2) }],
             },
           },
         };
@@ -305,15 +435,25 @@ export async function createBridgeServer(options = {}) {
         blocked = err instanceof SecurityError || Boolean(err?.blocked);
         blockedReason = blocked ? err.message : '';
         status = blocked ? 'blocked' : 'error';
+        const durationMs = Date.now() - startedAt;
 
         appendAuditLog(paths.auditLogPath, {
           timestamp: new Date().toISOString(),
           tool: toolName,
-          args: summarizeToolArgs(toolName, toolArgs),
-          durationMs: Date.now() - startedAt,
+          args: argsSummary,
+          durationMs,
           blocked,
           ...(blockedReason ? { blockedReason } : {}),
           status,
+          error: err.message,
+        });
+        companion.recordActivity({
+          toolName,
+          argsSummary,
+          durationMs,
+          status,
+          blocked,
+          blockedReason,
           error: err.message,
         });
 
@@ -534,6 +674,187 @@ export async function createBridgeServer(options = {}) {
         return;
       }
 
+      // 本地伴侣管理 API（硬性安全红线：仅允许本机直连且禁止包含明文 Token）
+      if (reqUrl.pathname.startsWith('/api/companion/')) {
+        if (!isLocalDirectRequest(req)) {
+          sendLocalJson(res, 403, {
+            error: 'Forbidden',
+            code: 'LOCAL_DIRECT_ONLY',
+            message: '本地伴侣管理接口仅允许本机直连请求，禁止经由反向代理或公网隧道访问',
+          });
+          return;
+        }
+
+        if (req.method === 'GET' && reqUrl.pathname === '/api/companion/state') {
+          const cfg = getEffectiveConfig();
+          sendLocalJson(res, 200, {
+            ok: true,
+            bridge: buildSafeBridgeInfo(cfg, actualPort),
+            ...companion.getState(),
+          });
+          return;
+        }
+
+        if (req.method === 'GET' && reqUrl.pathname === '/api/companion/events') {
+          res.writeHead(200, {
+            'content-type': 'text/event-stream; charset=utf-8',
+            'cache-control': 'no-store',
+            connection: 'keep-alive',
+          });
+
+          const writeSse = (eventName, payload) => {
+            if (res.writableEnded || res.destroyed) return;
+            res.write(`event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`);
+          };
+
+          const cfg = getEffectiveConfig();
+          writeSse('snapshot', {
+            ok: true,
+            bridge: buildSafeBridgeInfo(cfg, actualPort),
+            ...companion.getState(),
+          });
+
+          const unsubscribe = companion.subscribe((evt) => {
+            writeSse(evt.type, evt);
+          });
+
+          const keepaliveTimer = setInterval(() => {
+            if (!res.writableEnded && !res.destroyed) {
+              res.write(': keepalive\n\n');
+            }
+          }, 15_000);
+          if (typeof keepaliveTimer.unref === 'function') {
+            keepaliveTimer.unref();
+          }
+
+          const clientRecord = {
+            close() {
+              clearInterval(keepaliveTimer);
+              unsubscribe();
+              if (!res.writableEnded && !res.destroyed) {
+                res.end();
+              }
+            },
+          };
+          sseClients.add(clientRecord);
+
+          res.on('close', () => {
+            sseClients.delete(clientRecord);
+            clientRecord.close();
+          });
+          return;
+        }
+
+        const resolveMatch = reqUrl.pathname.match(COMPANION_APPROVAL_RESOLVE_RE);
+        if (req.method === 'POST' && resolveMatch) {
+          const approvalId = decodeURIComponent(resolveMatch[1]);
+          const rawBody = await readRequestBody(req);
+          let payload;
+          try {
+            payload = rawBody.trim() ? JSON.parse(rawBody) : {};
+          } catch {
+            sendLocalJson(res, 400, { error: '请求体必须是合法 JSON', code: 'INVALID_JSON' });
+            return;
+          }
+          const resolved = companion.resolveApproval(approvalId, payload);
+          sendLocalJson(res, 200, { ok: true, ...resolved });
+          return;
+        }
+
+        if (req.method === 'POST' && reqUrl.pathname === '/api/companion/policies') {
+          const rawBody = await readRequestBody(req);
+          let payload;
+          try {
+            payload = rawBody.trim() ? JSON.parse(rawBody) : {};
+          } catch {
+            sendLocalJson(res, 400, { error: '请求体必须是合法 JSON', code: 'INVALID_JSON' });
+            return;
+          }
+          const policies = companion.setPolicies(payload);
+          sendLocalJson(res, 200, { ok: true, policies, state: companion.getState() });
+          return;
+        }
+
+        if (req.method === 'POST' && reqUrl.pathname === '/api/companion/interject') {
+          const rawBody = await readRequestBody(req);
+          let payload;
+          try {
+            payload = rawBody.trim() ? JSON.parse(rawBody) : {};
+          } catch {
+            sendLocalJson(res, 400, { error: '请求体必须是合法 JSON', code: 'INVALID_JSON' });
+            return;
+          }
+          const interjection = companion.addInterjection(payload);
+          sendLocalJson(res, 201, { ok: true, interjection });
+          return;
+        }
+
+        const withdrawMatch = reqUrl.pathname.match(COMPANION_INTERJECT_WITHDRAW_RE);
+        if (req.method === 'DELETE' && withdrawMatch) {
+          const interjectionId = decodeURIComponent(withdrawMatch[1]);
+          const result = companion.withdrawInterjection(interjectionId);
+          sendLocalJson(res, 200, { ok: true, ...result });
+          return;
+        }
+
+        if (req.method === 'POST' && reqUrl.pathname === '/api/companion/roots') {
+          const rawBody = await readRequestBody(req);
+          let payload;
+          try {
+            payload = rawBody.trim() ? JSON.parse(rawBody) : {};
+          } catch {
+            sendLocalJson(res, 400, { error: '请求体必须是合法 JSON', code: 'INVALID_JSON' });
+            return;
+          }
+
+          const action = payload?.action;
+          const rawTargetPath = typeof payload?.path === 'string' ? payload.path.trim() : '';
+          if (action !== 'add' && action !== 'remove') {
+            sendLocalJson(res, 400, { error: 'action 仅允许 add 或 remove', code: 'INVALID_ROOT_ACTION' });
+            return;
+          }
+          if (!rawTargetPath) {
+            sendLocalJson(res, 400, { error: 'path 必须为非空路径', code: 'INVALID_ROOT_PATH' });
+            return;
+          }
+
+          const resolvedPath = path.resolve(rawTargetPath);
+          const cfg = getEffectiveConfig();
+          const currentRoots = Array.isArray(cfg.allowedRoots) ? [...cfg.allowedRoots] : [];
+          let nextRoots;
+
+          if (action === 'add') {
+            if (!fs.existsSync(resolvedPath) || !fs.statSync(resolvedPath).isDirectory()) {
+              sendLocalJson(res, 400, {
+                error: `目录不存在或不是有效目录: ${resolvedPath}`,
+                code: 'ROOT_DIR_NOT_FOUND',
+              });
+              return;
+            }
+            const targetKey = normalizePathForCompare(resolvedPath);
+            const exists = currentRoots.some((r) => normalizePathForCompare(r) === targetKey);
+            nextRoots = exists ? currentRoots : [...currentRoots, resolvedPath];
+          } else {
+            const targetKey = normalizePathForCompare(resolvedPath);
+            nextRoots = currentRoots.filter((r) => normalizePathForCompare(r) !== targetKey);
+          }
+
+          const saved = saveConfigPatch(
+            { allowedRoots: nextRoots },
+            { projectRoot: options.projectRoot, configPath: options.configPath },
+          );
+          if (options.allowedRoots !== undefined) {
+            staticOverride.allowedRoots = saved.allowedRoots;
+          }
+          companion.notifyEvent('roots_updated', { allowedRoots: saved.allowedRoots });
+          sendLocalJson(res, 200, { ok: true, allowedRoots: saved.allowedRoots });
+          return;
+        }
+
+        sendLocalJson(res, 404, { error: 'Not Found' });
+        return;
+      }
+
       sendJson(res, 404, { error: 'Not Found' });
     } catch (err) {
       if (err instanceof OAuthError) {
@@ -541,6 +862,13 @@ export async function createBridgeServer(options = {}) {
           ? { 'www-authenticate': 'Basic realm="gemini-ultra-worker-bridge"' }
           : {};
         sendJson(res, err.statusCode, err.toJSON(), extra);
+        return;
+      }
+      if (Number.isInteger(err?.statusCode) && err.statusCode >= 400 && err.statusCode < 500) {
+        sendLocalJson(res, err.statusCode, {
+          error: err.message,
+          code: err.code || 'BAD_REQUEST',
+        });
         return;
       }
       sendJson(res, 500, { error: err.message || 'Internal Server Error' });
@@ -565,8 +893,14 @@ export async function createBridgeServer(options = {}) {
     host: initialConfig.host,
     paths,
     oauth,
+    companion,
     getEffectiveConfig,
     async close() {
+      companion.destroy();
+      for (const client of Array.from(sseClients)) {
+        client.close();
+      }
+      sseClients.clear();
       await new Promise((resolve) => server.close(() => resolve()));
     },
   };

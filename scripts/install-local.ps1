@@ -32,7 +32,8 @@ $ItemsToCopy = @(
     "src",
     "rules",
     "skills",
-    "scripts"
+    "scripts",
+    "sidecars"
 )
 
 foreach ($Item in $ItemsToCopy) {
@@ -56,7 +57,7 @@ foreach ($Item in $ItemsToCopy) {
 $McpServerEntry = Join-Path $TargetDir "src\mcp\server.mjs"
 $McpConfigObj = @{
     mcpServers = @{
-        "gemini-ultra-worker" = @{
+        "ultra" = @{
             command = "node"
             args = @($McpServerEntry)
         }

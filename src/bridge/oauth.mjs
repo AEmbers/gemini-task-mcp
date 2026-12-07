@@ -10,6 +10,7 @@ export const REFRESH_TOKEN_TTL_MS = 90 * 24 * 60 * 60 * 1000;
 
 const SUPPORTED_AUTH_METHODS = new Set(['none', 'client_secret_post', 'client_secret_basic']);
 const SUPPORTED_GRANT_TYPES = new Set(['authorization_code', 'refresh_token']);
+const SUPPORTED_SCOPES = new Set([DEFAULT_SCOPE]);
 const PKCE_VERIFIER_REGEX = /^[A-Za-z0-9\-._~]{43,128}$/;
 const PKCE_CHALLENGE_REGEX = /^[A-Za-z0-9\-_]{43,128}$/;
 
@@ -99,17 +100,6 @@ function sha256Buffer(value) {
  */
 function sha256Hex(value) {
   return sha256Buffer(value).toString('hex');
-}
-
-/**
- * 使用常量时间比对两个字符串（通过 SHA-256 规避长度差异时序侧信道）。
- * @param {string} left
- * @param {string} right
- * @returns {boolean}
- */
-function constantTimeEqualStrings(left, right) {
-  if (typeof left !== 'string' || typeof right !== 'string') return false;
-  return crypto.timingSafeEqual(sha256Buffer(left), sha256Buffer(right));
 }
 
 /**
@@ -296,10 +286,12 @@ function parseBasicAuthHeader(authHeader) {
  * @param {{ storePath: string, getConfig: () => object }} options
  */
 export function createOAuthManager({ storePath, getConfig }) {
-  /** 内存态 5 分钟单次消费授权码 */
+  /** 内存态 5 分钟单次消费授权码（键为 code 的 SHA-256 Hex） */
   const authCodes = new Map();
-  /** 内存态 10 分钟单次消费 CSRF 会话 */
+  /** 内存态 10 分钟单次消费 CSRF 会话（键为 csrfToken 的 SHA-256 Hex） */
   const csrfSessions = new Map();
+  /** 基于 (storePath, mtimeMs, size) 的内存缓存，写时同步更新 */
+  let storeCache = null;
 
   function createEmptyStore() {
     return {
@@ -310,21 +302,46 @@ export function createOAuthManager({ storePath, getConfig }) {
     };
   }
 
+  function cloneStore(store) {
+    return {
+      version: 1,
+      clients: { ...store.clients },
+      accessTokens: { ...store.accessTokens },
+      refreshTokens: { ...store.refreshTokens },
+    };
+  }
+
   function loadStore() {
-    if (!fs.existsSync(storePath)) {
+    let stat;
+    try {
+      stat = fs.statSync(storePath);
+    } catch {
+      storeCache = null;
       return createEmptyStore();
     }
+
+    if (storeCache && storeCache.mtimeMs === stat.mtimeMs && storeCache.size === stat.size) {
+      return cloneStore(storeCache.store);
+    }
+
     try {
       const raw = fs.readFileSync(storePath, 'utf8');
-      if (!raw.trim()) return createEmptyStore();
+      if (!raw.trim()) {
+        const empty = createEmptyStore();
+        storeCache = { mtimeMs: stat.mtimeMs, size: stat.size, store: cloneStore(empty) };
+        return empty;
+      }
       const parsed = JSON.parse(raw);
-      return {
+      const normalized = {
         version: 1,
         clients: parsed && typeof parsed.clients === 'object' && parsed.clients ? parsed.clients : {},
         accessTokens: parsed && typeof parsed.accessTokens === 'object' && parsed.accessTokens ? parsed.accessTokens : {},
         refreshTokens: parsed && typeof parsed.refreshTokens === 'object' && parsed.refreshTokens ? parsed.refreshTokens : {},
       };
+      storeCache = { mtimeMs: stat.mtimeMs, size: stat.size, store: cloneStore(normalized) };
+      return normalized;
     } catch {
+      storeCache = null;
       return createEmptyStore();
     }
   }
@@ -354,6 +371,16 @@ export function createOAuthManager({ storePath, getConfig }) {
   function saveStore(store) {
     pruneExpiredStoreEntries(store);
     writeJsonAtomic(storePath, store);
+    try {
+      const stat = fs.statSync(storePath);
+      storeCache = {
+        mtimeMs: stat.mtimeMs,
+        size: stat.size,
+        store: cloneStore(store),
+      };
+    } catch {
+      storeCache = null;
+    }
   }
 
   /**
@@ -364,7 +391,7 @@ export function createOAuthManager({ storePath, getConfig }) {
   function findClient(clientId) {
     if (typeof clientId !== 'string' || !clientId.trim()) return null;
     const store = loadStore();
-    if (store.clients[clientId]) {
+    if (Object.hasOwn(store.clients, clientId) && store.clients[clientId]) {
       return {
         ...store.clients[clientId],
         source: 'dynamic',
@@ -528,14 +555,27 @@ export function createOAuthManager({ storePath, getConfig }) {
       if (!PKCE_CHALLENGE_REGEX.test(codeChallenge)) {
         throw new OAuthError(400, 'invalid_request', 'code_challenge 格式不合法');
       }
-    } else if (codeChallengeMethod && codeChallengeMethod !== 'S256') {
-      throw new OAuthError(400, 'invalid_request', '仅支持 S256 code_challenge_method');
+    } else {
+      if (codeChallengeMethod) {
+        throw new OAuthError(400, 'invalid_request', '提供 code_challenge_method 时必须同时提供 code_challenge');
+      }
+      if (client.token_endpoint_auth_method === 'none') {
+        throw new OAuthError(400, 'invalid_request', '公共客户端必须启用 PKCE (S256 code_challenge)');
+      }
     }
 
     const state = typeof rawParams.state === 'string' ? rawParams.state : '';
-    const requestedScope = typeof rawParams.scope === 'string' && rawParams.scope.trim()
-      ? rawParams.scope.trim()
-      : DEFAULT_SCOPE;
+    const rawScope = typeof rawParams.scope === 'string' ? rawParams.scope.trim() : '';
+    let normalizedScope = DEFAULT_SCOPE;
+    if (rawScope) {
+      const scopeTokens = rawScope.split(/\s+/).filter(Boolean);
+      for (const token of scopeTokens) {
+        if (!SUPPORTED_SCOPES.has(token)) {
+          throw new OAuthError(400, 'invalid_scope', `不支持的 scope: ${token}`);
+        }
+      }
+      normalizedScope = Array.from(new Set(scopeTokens)).join(' ');
+    }
 
     return {
       client,
@@ -545,7 +585,7 @@ export function createOAuthManager({ storePath, getConfig }) {
       code_challenge: codeChallenge,
       code_challenge_method: codeChallenge ? 'S256' : '',
       state,
-      scope: requestedScope.includes(DEFAULT_SCOPE) ? DEFAULT_SCOPE : requestedScope,
+      scope: normalizedScope,
     };
   }
 
@@ -559,8 +599,9 @@ export function createOAuthManager({ storePath, getConfig }) {
     pruneExpiredMemoryEntries();
     const validated = validateAuthorizeParams(queryParams);
     const csrfToken = crypto.randomBytes(24).toString('base64url');
+    const csrfKey = sha256Hex(csrfToken);
 
-    csrfSessions.set(csrfToken, {
+    csrfSessions.set(csrfKey, {
       client_id: validated.client_id,
       redirect_uri: validated.redirect_uri,
       code_challenge: validated.code_challenge,
@@ -680,27 +721,20 @@ export function createOAuthManager({ storePath, getConfig }) {
       throw new OAuthError(400, 'invalid_request', '缺少 csrf_token');
     }
 
-    // 校验前先消费删除，确保 CSRF token 严格单次使用
-    let matchedKey = null;
-    for (const key of csrfSessions.keys()) {
-      if (constantTimeEqualStrings(key, csrfToken)) {
-        matchedKey = key;
-        break;
-      }
-    }
-
-    if (!matchedKey) {
+    // O(1) 定位并立刻消费删除，确保 CSRF token 严格单次使用
+    const csrfDigest = sha256Buffer(csrfToken);
+    const csrfKey = csrfDigest.toString('hex');
+    const session = csrfSessions.get(csrfKey);
+    if (!session) {
       throw new OAuthError(400, 'invalid_request', 'csrf_token 无效或已失效，请重新发起授权');
     }
+    csrfSessions.delete(csrfKey);
 
-    const session = csrfSessions.get(matchedKey);
-    csrfSessions.delete(matchedKey);
-
-    if (!session || session.expiresAt <= Date.now()) {
+    if (!crypto.timingSafeEqual(csrfDigest, Buffer.from(csrfKey, 'hex')) || session.expiresAt <= Date.now()) {
       throw new OAuthError(400, 'invalid_request', '授权会话已过期，请刷新重试');
     }
 
-    // 二次校验表单字段必须与 GET 阶段绑定的会话参数完全一致
+    // 二次校验表单字段必须与 GET 阶段绑定的会话参数完全一致（含 scope）
     const validated = validateAuthorizeParams(formParams);
     if (
       validated.client_id !== session.client_id
@@ -708,6 +742,7 @@ export function createOAuthManager({ storePath, getConfig }) {
       || validated.code_challenge !== session.code_challenge
       || validated.code_challenge_method !== session.code_challenge_method
       || validated.state !== session.state
+      || validated.scope !== session.scope
     ) {
       throw new OAuthError(400, 'invalid_request', '授权参数与初始会话不一致');
     }
@@ -727,7 +762,7 @@ export function createOAuthManager({ storePath, getConfig }) {
     }
 
     const code = `guw_code_${crypto.randomBytes(24).toString('base64url')}`;
-    authCodes.set(code, {
+    authCodes.set(sha256Hex(code), {
       client_id: validated.client_id,
       redirect_uri: validated.redirect_uri,
       code_challenge: validated.code_challenge,
@@ -851,23 +886,16 @@ export function createOAuthManager({ storePath, getConfig }) {
         throw new OAuthError(400, 'invalid_request', '缺少授权码 code');
       }
 
-      // 定位并立刻消费删除授权码，严格防重放与暴力探测
-      let matchedCodeKey = null;
-      for (const key of authCodes.keys()) {
-        if (constantTimeEqualStrings(key, code)) {
-          matchedCodeKey = key;
-          break;
-        }
-      }
-
-      if (!matchedCodeKey) {
+      // O(1) 定位并立刻消费删除授权码，严格防重放与暴力探测
+      const codeDigest = sha256Buffer(code);
+      const codeKey = codeDigest.toString('hex');
+      const codeRecord = authCodes.get(codeKey);
+      if (!codeRecord) {
         throw new OAuthError(400, 'invalid_grant', '授权码无效或已消费');
       }
+      authCodes.delete(codeKey);
 
-      const codeRecord = authCodes.get(matchedCodeKey);
-      authCodes.delete(matchedCodeKey);
-
-      if (!codeRecord || codeRecord.expiresAt <= Date.now()) {
+      if (!crypto.timingSafeEqual(codeDigest, Buffer.from(codeKey, 'hex')) || codeRecord.expiresAt <= Date.now()) {
         throw new OAuthError(400, 'invalid_grant', '授权码已过期');
       }
 
@@ -896,17 +924,16 @@ export function createOAuthManager({ storePath, getConfig }) {
 
       const store = loadStore();
       const now = Date.now();
-      let matchedHash = null;
-      let matchedEntry = null;
+      const rtDigest = sha256Buffer(refreshToken);
+      const rtHash = rtDigest.toString('hex');
+      const matchedEntry = Object.hasOwn(store.refreshTokens, rtHash) ? store.refreshTokens[rtHash] : null;
 
-      for (const [storedHash, entry] of Object.entries(store.refreshTokens)) {
-        if (verifySecretAgainstSha256Hex(refreshToken, storedHash)) {
-          matchedHash = storedHash;
-          matchedEntry = entry;
-        }
-      }
-
-      if (!matchedHash || !matchedEntry || matchedEntry.expires_at <= now) {
+      if (
+        !matchedEntry
+        || !crypto.timingSafeEqual(rtDigest, Buffer.from(rtHash, 'hex'))
+        || typeof matchedEntry.expires_at !== 'number'
+        || matchedEntry.expires_at <= now
+      ) {
         throw new OAuthError(400, 'invalid_grant', 'refresh_token 无效或已过期');
       }
 
@@ -915,7 +942,7 @@ export function createOAuthManager({ storePath, getConfig }) {
       }
 
       // 轮换刷新令牌：作废旧 refresh_token，签发新令牌对
-      delete store.refreshTokens[matchedHash];
+      delete store.refreshTokens[rtHash];
       return issueTokenPair(client.client_id, matchedEntry.scope, store);
     }
 
@@ -923,7 +950,7 @@ export function createOAuthManager({ storePath, getConfig }) {
   }
 
   /**
-   * 使用常量时间比对校验未过期 OAuth `access_token`。
+   * 使用常量时间比对校验未过期 OAuth `access_token`（O(1) 哈希索引 + timingSafeEqual）。
    * @param {string} rawBearer
    * @returns {boolean}
    */
@@ -931,17 +958,12 @@ export function createOAuthManager({ storePath, getConfig }) {
     if (typeof rawBearer !== 'string' || !rawBearer) return false;
     const store = loadStore();
     const now = Date.now();
-    let matched = false;
-
-    for (const [storedHash, entry] of Object.entries(store.accessTokens)) {
-      const isHashMatch = verifySecretAgainstSha256Hex(rawBearer, storedHash);
-      const isNotExpired = Boolean(entry && typeof entry.expires_at === 'number' && entry.expires_at > now);
-      if (isHashMatch && isNotExpired) {
-        matched = true;
-      }
-    }
-
-    return matched;
+    const tokenDigest = sha256Buffer(rawBearer);
+    const tokenHash = tokenDigest.toString('hex');
+    const entry = Object.hasOwn(store.accessTokens, tokenHash) ? store.accessTokens[tokenHash] : null;
+    if (!entry) return false;
+    if (!crypto.timingSafeEqual(tokenDigest, Buffer.from(tokenHash, 'hex'))) return false;
+    return typeof entry.expires_at === 'number' && entry.expires_at > now;
   }
 
   return {

@@ -9,6 +9,31 @@ const __dirname = path.dirname(__filename);
 /** 插件项目默认根目录 */
 export const DEFAULT_PROJECT_ROOT = path.resolve(__dirname, '../..');
 
+/** 允许的工具权限策略值 */
+export const VALID_TOOL_POLICIES = Object.freeze(['auto', 'ask', 'deny']);
+
+/** 默认工具权限策略（全部 auto 以保持 100% 向后兼容） */
+export const DEFAULT_TOOL_POLICIES = Object.freeze({
+  read: 'auto',
+  write: 'auto',
+  exec: 'auto',
+});
+
+/**
+ * 规范化工具权限策略对象，非法或缺失值自动回退到 'auto'。
+ * @param {unknown} rawPolicies
+ * @returns {{ read: 'auto'|'ask'|'deny', write: 'auto'|'ask'|'deny', exec: 'auto'|'ask'|'deny' }}
+ */
+export function normalizeToolPolicies(rawPolicies) {
+  const src = rawPolicies && typeof rawPolicies === 'object' ? rawPolicies : {};
+  const pick = (val) => (VALID_TOOL_POLICIES.includes(val) ? val : 'auto');
+  return {
+    read: pick(src.read),
+    write: pick(src.write),
+    exec: pick(src.exec),
+  };
+}
+
 /** 默认 Bridge 配置常量 */
 export const DEFAULT_BRIDGE_CONFIG = Object.freeze({
   host: '127.0.0.1',
@@ -18,6 +43,7 @@ export const DEFAULT_BRIDGE_CONFIG = Object.freeze({
   bridgeDisplayName: 'Gemini Ultra Worker Bridge',
   extraBlockedPatterns: [],
   oauthClients: [],
+  toolPolicies: DEFAULT_TOOL_POLICIES,
 });
 
 /**
@@ -112,6 +138,29 @@ function parseAllowedRootsEnv(rawValue) {
     .filter(Boolean);
 }
 
+const ensuredDirs = new Set();
+/** @type {Map<string, { mtimeMs: number, size: number, mergedDisk: object }>} */
+const configCache = new Map();
+
+function ensureDirOnce(dirPath) {
+  if (ensuredDirs.has(dirPath)) return;
+  fs.mkdirSync(dirPath, { recursive: true });
+  ensuredDirs.add(dirPath);
+}
+
+function cloneDiskConfig(cfg) {
+  return {
+    ...cfg,
+    allowedRoots: [...cfg.allowedRoots],
+    extraBlockedPatterns: [...cfg.extraBlockedPatterns],
+    oauthClients: cfg.oauthClients.map((c) => ({
+      ...c,
+      redirect_uris: [...c.redirect_uris],
+    })),
+    toolPolicies: { ...cfg.toolPolicies },
+  };
+}
+
 /**
  * 原子写入 JSON 文件（先写临时文件再重命名替换，防止半写损坏）。
  * @param {string} filePath
@@ -119,39 +168,28 @@ function parseAllowedRootsEnv(rawValue) {
  */
 export function writeJsonAtomic(filePath, data) {
   const dir = path.dirname(filePath);
-  fs.mkdirSync(dir, { recursive: true });
+  ensureDirOnce(dir);
   const tempPath = `${filePath}.tmp.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
-  fs.writeFileSync(tempPath, `${JSON.stringify(data, null, 2)}\n`, 'utf8');
+  const serialized = `${JSON.stringify(data, null, 2)}\n`;
+  try {
+    fs.writeFileSync(tempPath, serialized, 'utf8');
+  } catch (err) {
+    if (err?.code === 'ENOENT') {
+      ensuredDirs.delete(dir);
+      ensureDirOnce(dir);
+      fs.writeFileSync(tempPath, serialized, 'utf8');
+    } else {
+      throw err;
+    }
+  }
   fs.renameSync(tempPath, filePath);
 }
 
-/**
- * 加载或初始化 `.local/local.config.json`，并应用环境变量覆盖。
- * 注意：绝不将 Token 输出到标准输出或写入受 Git 跟踪的文件。
- * @param {{ projectRoot?: string, configPath?: string }} [options]
- * @returns {{ config: object, paths: ReturnType<typeof resolveLocalPaths>, created: boolean }}
- */
-export function loadOrInitConfig(options = {}) {
-  const paths = resolveLocalPaths(options.projectRoot);
-  const targetConfigPath = options.configPath ? path.resolve(options.configPath) : paths.configPath;
-
-  fs.mkdirSync(path.dirname(targetConfigPath), { recursive: true });
-  fs.mkdirSync(paths.tasksDir, { recursive: true });
-
-  let diskConfig = {};
-  let created = false;
+function normalizeDiskConfig(diskConfig) {
   let needsPersist = false;
-
-  if (fs.existsSync(targetConfigPath)) {
-    const raw = fs.readFileSync(targetConfigPath, 'utf8');
-    diskConfig = raw.trim() ? JSON.parse(raw) : {};
-  } else {
-    created = true;
-    needsPersist = true;
-  }
-
-  if (typeof diskConfig.token !== 'string' || diskConfig.token.trim().length < 16) {
-    diskConfig.token = generateBearerToken();
+  let token = typeof diskConfig.token === 'string' ? diskConfig.token.trim() : '';
+  if (token.length < 16) {
+    token = generateBearerToken();
     needsPersist = true;
   }
 
@@ -162,7 +200,7 @@ export function loadOrInitConfig(options = {}) {
     port: Number.isInteger(diskConfig.port) && diskConfig.port >= 0 && diskConfig.port <= 65535
       ? diskConfig.port
       : DEFAULT_BRIDGE_CONFIG.port,
-    token: diskConfig.token.trim(),
+    token,
     allowedRoots: Array.isArray(diskConfig.allowedRoots)
       ? diskConfig.allowedRoots.filter((r) => typeof r === 'string' && r.trim()).map((r) => path.resolve(r))
       : [...DEFAULT_BRIDGE_CONFIG.allowedRoots],
@@ -174,66 +212,152 @@ export function loadOrInitConfig(options = {}) {
       ? diskConfig.extraBlockedPatterns.filter((p) => typeof p === 'string' && p.trim())
       : [],
     oauthClients: normalizeOAuthClients(diskConfig.oauthClients),
+    toolPolicies: normalizeToolPolicies(diskConfig.toolPolicies),
   };
 
-  if (needsPersist) {
-    writeJsonAtomic(targetConfigPath, mergedDisk);
+  return { mergedDisk, needsPersist };
+}
+
+function updateConfigCache(targetConfigPath, mergedDisk) {
+  try {
+    const stat = fs.statSync(targetConfigPath);
+    configCache.set(targetConfigPath, {
+      mtimeMs: stat.mtimeMs,
+      size: stat.size,
+      mergedDisk: cloneDiskConfig(mergedDisk),
+    });
+  } catch {
+    configCache.delete(targetConfigPath);
+  }
+}
+
+/**
+ * 仅加载并规范化纯磁盘配置（不应用环境变量覆盖），并利用 (configPath, mtimeMs, size) 缓存避免重复 IO/JSON 解析。
+ */
+function loadDiskConfigInternal(options = {}) {
+  const paths = resolveLocalPaths(options.projectRoot);
+  const targetConfigPath = options.configPath ? path.resolve(options.configPath) : paths.configPath;
+  const resolvedPaths = {
+    ...paths,
+    configPath: targetConfigPath,
+  };
+
+  let stat = null;
+  try {
+    stat = fs.statSync(targetConfigPath);
+  } catch (err) {
+    if (err?.code !== 'ENOENT') throw err;
   }
 
-  // 应用环境变量覆盖（仅内存生效，避免将临时 env 固化进磁盘配置）
-  const envRoots = parseAllowedRootsEnv(process.env.GEMINI_ULTRA_ALLOWED_ROOTS);
-  const envPort = process.env.GEMINI_ULTRA_BRIDGE_PORT
-    ? Number.parseInt(process.env.GEMINI_ULTRA_BRIDGE_PORT, 10)
-    : undefined;
+  if (stat) {
+    const cached = configCache.get(targetConfigPath);
+    if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+      return {
+        diskConfig: cloneDiskConfig(cached.mergedDisk),
+        paths: resolvedPaths,
+        created: false,
+      };
+    }
+  }
 
-  const effectiveConfig = {
-    ...mergedDisk,
-    host: process.env.GEMINI_ULTRA_BRIDGE_HOST?.trim() || mergedDisk.host,
-    port: Number.isInteger(envPort) && envPort >= 0 && envPort <= 65535 ? envPort : mergedDisk.port,
-    token: process.env.GEMINI_ULTRA_BRIDGE_TOKEN?.trim() || mergedDisk.token,
-    allowedRoots: envRoots ? envRoots.map((r) => path.resolve(r)) : mergedDisk.allowedRoots,
-    tunnelUrl: process.env.GEMINI_ULTRA_TUNNEL_URL !== undefined
-      ? process.env.GEMINI_ULTRA_TUNNEL_URL.trim()
-      : mergedDisk.tunnelUrl,
-    bridgeDisplayName: process.env.GEMINI_ULTRA_BRIDGE_NAME?.trim() || mergedDisk.bridgeDisplayName,
-  };
+  ensureDirOnce(path.dirname(targetConfigPath));
+  ensureDirOnce(paths.tasksDir);
+
+  let rawDisk = {};
+  let created = false;
+  let needsPersist = false;
+
+  if (stat) {
+    const raw = fs.readFileSync(targetConfigPath, 'utf8');
+    rawDisk = raw.trim() ? JSON.parse(raw) : {};
+  } else {
+    created = true;
+    needsPersist = true;
+  }
+
+  const normalized = normalizeDiskConfig(rawDisk);
+  needsPersist = needsPersist || normalized.needsPersist;
+
+  if (needsPersist) {
+    writeJsonAtomic(targetConfigPath, normalized.mergedDisk);
+  }
+  updateConfigCache(targetConfigPath, normalized.mergedDisk);
 
   return {
-    config: effectiveConfig,
-    paths: {
-      ...paths,
-      configPath: targetConfigPath,
-    },
+    diskConfig: cloneDiskConfig(normalized.mergedDisk),
+    paths: resolvedPaths,
     created,
   };
 }
 
 /**
- * 更新并持久化 `.local/local.config.json`（保留现有 token 等未修改字段）。
+ * 将运行时环境变量覆盖合并到纯磁盘配置上（仅内存生效，严禁写回磁盘）。
+ */
+function applyEnvOverrides(diskConfig) {
+  const envRoots = parseAllowedRootsEnv(process.env.GEMINI_ULTRA_ALLOWED_ROOTS);
+  const envPort = process.env.GEMINI_ULTRA_BRIDGE_PORT
+    ? Number.parseInt(process.env.GEMINI_ULTRA_BRIDGE_PORT, 10)
+    : undefined;
+
+  return {
+    ...diskConfig,
+    host: process.env.GEMINI_ULTRA_BRIDGE_HOST?.trim() || diskConfig.host,
+    port: Number.isInteger(envPort) && envPort >= 0 && envPort <= 65535 ? envPort : diskConfig.port,
+    token: process.env.GEMINI_ULTRA_BRIDGE_TOKEN?.trim() || diskConfig.token,
+    allowedRoots: envRoots ? envRoots.map((r) => path.resolve(r)) : diskConfig.allowedRoots,
+    tunnelUrl: process.env.GEMINI_ULTRA_TUNNEL_URL !== undefined
+      ? process.env.GEMINI_ULTRA_TUNNEL_URL.trim()
+      : diskConfig.tunnelUrl,
+    bridgeDisplayName: process.env.GEMINI_ULTRA_BRIDGE_NAME?.trim() || diskConfig.bridgeDisplayName,
+  };
+}
+
+/**
+ * 加载或初始化 `.local/local.config.json`，并应用环境变量覆盖。
+ * 注意：绝不将 Token 输出到标准输出或写入受 Git 跟踪的文件。
+ * @param {{ projectRoot?: string, configPath?: string }} [options]
+ * @returns {{ config: object, paths: ReturnType<typeof resolveLocalPaths>, created: boolean }}
+ */
+export function loadOrInitConfig(options = {}) {
+  const { diskConfig, paths, created } = loadDiskConfigInternal(options);
+  return {
+    config: applyEnvOverrides(diskConfig),
+    paths,
+    created,
+  };
+}
+
+/**
+ * 更新并持久化 `.local/local.config.json`（仅基于纯磁盘配置应用 patch，绝不将临时环境变量固化进磁盘）。
+ * 返回值为合并当前环境变量覆盖后的运行时生效配置。
  * @param {Partial<typeof DEFAULT_BRIDGE_CONFIG> & { token?: string }} patch
  * @param {{ projectRoot?: string, configPath?: string }} [options]
- * @returns {object} 更新后的完整磁盘配置
+ * @returns {object} 更新后的运行时生效配置
  */
 export function saveConfigPatch(patch, options = {}) {
-  const { config, paths } = loadOrInitConfig(options);
-  const next = {
-    host: typeof patch.host === 'string' && patch.host.trim() ? patch.host.trim() : config.host,
-    port: Number.isInteger(patch.port) && patch.port >= 0 && patch.port <= 65535 ? patch.port : config.port,
-    token: typeof patch.token === 'string' && patch.token.trim().length >= 16 ? patch.token.trim() : config.token,
+  const { diskConfig, paths } = loadDiskConfigInternal(options);
+  const nextDisk = {
+    host: typeof patch.host === 'string' && patch.host.trim() ? patch.host.trim() : diskConfig.host,
+    port: Number.isInteger(patch.port) && patch.port >= 0 && patch.port <= 65535 ? patch.port : diskConfig.port,
+    token: typeof patch.token === 'string' && patch.token.trim().length >= 16 ? patch.token.trim() : diskConfig.token,
     allowedRoots: Array.isArray(patch.allowedRoots)
       ? Array.from(new Set(patch.allowedRoots.filter((r) => typeof r === 'string' && r.trim()).map((r) => path.resolve(r))))
-      : config.allowedRoots,
-    tunnelUrl: typeof patch.tunnelUrl === 'string' ? patch.tunnelUrl.trim() : config.tunnelUrl,
+      : diskConfig.allowedRoots,
+    tunnelUrl: typeof patch.tunnelUrl === 'string' ? patch.tunnelUrl.trim() : diskConfig.tunnelUrl,
     bridgeDisplayName: typeof patch.bridgeDisplayName === 'string' && patch.bridgeDisplayName.trim()
       ? patch.bridgeDisplayName.trim()
-      : config.bridgeDisplayName,
+      : diskConfig.bridgeDisplayName,
     extraBlockedPatterns: Array.isArray(patch.extraBlockedPatterns)
       ? patch.extraBlockedPatterns.filter((p) => typeof p === 'string' && p.trim())
-      : config.extraBlockedPatterns,
+      : diskConfig.extraBlockedPatterns,
     oauthClients: Array.isArray(patch.oauthClients)
       ? normalizeOAuthClients(patch.oauthClients)
-      : config.oauthClients,
+      : diskConfig.oauthClients,
+    toolPolicies: patch.toolPolicies && typeof patch.toolPolicies === 'object'
+      ? normalizeToolPolicies({ ...diskConfig.toolPolicies, ...patch.toolPolicies })
+      : normalizeToolPolicies(diskConfig.toolPolicies),
   };
-  writeJsonAtomic(paths.configPath, next);
-  return next;
+  writeJsonAtomic(paths.configPath, nextDisk);
+  updateConfigCache(paths.configPath, nextDisk);
+  return applyEnvOverrides(cloneDiskConfig(nextDisk));
 }

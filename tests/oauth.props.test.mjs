@@ -9,6 +9,7 @@ import {
   buildProtectedResourceMetadata,
   computePkceS256,
   createOAuthManager,
+  DEFAULT_SCOPE,
   OAuthError,
   validateRedirectUri,
   verifyPkceS256,
@@ -380,6 +381,103 @@ describe('OAuth 2.1 属性测试与协议闭环验证 (oauth.props)', () => {
       }),
       (err) => err instanceof OAuthError && err.error === 'invalid_grant',
     );
+  });
+
+  it('P3（120 组）：OAuth scope 白名单/POST 一致性 & PKCE 降级防护', () => {
+    const seed = 20261233;
+    const rng = createRng(seed);
+    const publicClient = manager.registerClient({
+      client_name: 'Public PKCE Enforce Client',
+      redirect_uris: ['https://public.example.com/cb'],
+      token_endpoint_auth_method: 'none',
+    });
+    const confidentialClient = manager.registerClient({
+      client_name: 'Confidential Client',
+      redirect_uris: ['https://conf.example.com/cb'],
+      token_endpoint_auth_method: 'client_secret_post',
+    });
+
+    const evilScopes = [
+      'mcp:tools:admin',
+      'evil mcp:tools',
+      'mcp:tools admin',
+      'admin',
+      'read write',
+      'mcp:tool',
+      'root:*',
+    ];
+
+    for (let i = 0; i < 120; i += 1) {
+      const verifier = randomVerifier(rng, 48);
+      const challenge = computePkceS256(verifier);
+
+      // 1) 越权或包含非白名单令牌的 scope 必须抛出 invalid_scope
+      const badScope = `${pick(rng, evilScopes)} ${randomSlug(rng, 3, 5)}`;
+      assert.throws(
+        () => manager.validateAuthorizeParams({
+          client_id: publicClient.client_id,
+          redirect_uri: 'https://public.example.com/cb',
+          response_type: 'code',
+          code_challenge: challenge,
+          code_challenge_method: 'S256',
+          scope: badScope,
+        }),
+        (err) => err instanceof OAuthError && err.statusCode === 400 && err.error === 'invalid_scope',
+        `seed=${seed} case=${i} 越权 scope 未被拒绝: ${badScope}`,
+      );
+
+      // 2) 公共客户端缺失 code_challenge，或传了 code_challenge_method 但缺失 code_challenge，必被拒绝
+      assert.throws(
+        () => manager.validateAuthorizeParams({
+          client_id: publicClient.client_id,
+          redirect_uri: 'https://public.example.com/cb',
+          response_type: 'code',
+          scope: DEFAULT_SCOPE,
+        }),
+        (err) => err instanceof OAuthError && err.statusCode === 400 && err.error === 'invalid_request',
+        `seed=${seed} case=${i} 公共客户端缺失 PKCE 未被拒绝`,
+      );
+
+      assert.throws(
+        () => manager.validateAuthorizeParams({
+          client_id: confidentialClient.client_id,
+          redirect_uri: 'https://conf.example.com/cb',
+          response_type: 'code',
+          code_challenge_method: pick(rng, ['S256', 'plain']),
+          code_challenge: '',
+          scope: DEFAULT_SCOPE,
+        }),
+        (err) => err instanceof OAuthError && err.statusCode === 400 && err.error === 'invalid_request',
+        `seed=${seed} case=${i} 空 code_challenge 带 method 未被拒绝`,
+      );
+
+      // 3) POST 表单阶段篡改 scope 或 state 必须被拒绝
+      const state = `st_${randomSlug(rng)}_${i}`;
+      const { csrfToken } = manager.renderAuthorizePage({
+        client_id: publicClient.client_id,
+        redirect_uri: 'https://public.example.com/cb',
+        response_type: 'code',
+        code_challenge: challenge,
+        code_challenge_method: 'S256',
+        state,
+      });
+
+      assert.throws(
+        () => manager.submitAuthorization({
+          csrf_token: csrfToken,
+          client_id: publicClient.client_id,
+          redirect_uri: 'https://public.example.com/cb',
+          response_type: 'code',
+          code_challenge: challenge,
+          code_challenge_method: 'S256',
+          state: i % 2 === 0 ? state : `${state}_tampered`,
+          scope: i % 2 === 0 ? `${DEFAULT_SCOPE} extra_${randomSlug(rng)}` : DEFAULT_SCOPE,
+          decision: 'approve',
+        }),
+        (err) => err instanceof OAuthError && err.statusCode === 400,
+        `seed=${seed} case=${i} POST 参数篡改未被拦截`,
+      );
+    }
   });
 });
 

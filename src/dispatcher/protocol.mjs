@@ -154,8 +154,19 @@ export function saveTaskMeta(tasksDir, record) {
   return metaPath;
 }
 
+function safeReadJsonFile(filePath) {
+  if (!fs.existsSync(filePath)) return null;
+  try {
+    const raw = fs.readFileSync(filePath, 'utf8');
+    return raw.trim() ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * 读取任务元数据（`.meta.json`）与 Bridge 回传结果（`.json`）。
+ * 对损坏 JSON 安全兜底返回 `null`，避免崩溃。
  * @param {string} tasksDir
  * @param {string} taskId
  */
@@ -164,12 +175,8 @@ export function readTaskBundle(tasksDir, taskId) {
   const metaPath = path.join(tasksDir, `${safeId}.meta.json`);
   const resultPath = path.join(tasksDir, `${safeId}.json`);
 
-  const meta = fs.existsSync(metaPath)
-    ? JSON.parse(fs.readFileSync(metaPath, 'utf8'))
-    : null;
-  const result = fs.existsSync(resultPath)
-    ? JSON.parse(fs.readFileSync(resultPath, 'utf8'))
-    : null;
+  const meta = safeReadJsonFile(metaPath);
+  const result = safeReadJsonFile(resultPath);
 
   return { taskId: safeId, meta, result, metaPath, resultPath };
 }

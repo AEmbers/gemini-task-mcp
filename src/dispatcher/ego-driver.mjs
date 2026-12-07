@@ -42,7 +42,8 @@ export class ConcurrencyGuard {
    * @param {number} [maxConcurrency=1]
    */
   constructor(maxConcurrency = MAX_DISPATCH_CONCURRENCY) {
-    this.maxConcurrency = Math.max(1, Number(maxConcurrency) || 1);
+    const parsed = Number(maxConcurrency);
+    this.maxConcurrency = Number.isFinite(parsed) ? Math.max(1, Math.floor(parsed)) : 1;
     /** @type {Set<string>} */
     this.activeTasks = new Set();
   }
@@ -52,6 +53,9 @@ export class ConcurrencyGuard {
    * @param {string} taskId
    */
   acquire(taskId) {
+    if (typeof taskId !== 'string' || !taskId.trim()) {
+      throw new TypeError('taskId 必须为非空字符串');
+    }
     if (this.activeTasks.has(taskId)) {
       throw new ConcurrencyLimitError(taskId);
     }
@@ -307,17 +311,31 @@ if (
 }
 
 /**
- * 解析 `ego-browser nodejs` 标准输出中的结构化结果标记。
- * @param {string} stdout
+ * 解析 `ego-browser nodejs` 标准输出与标准错误流中的结构化结果标记。
+ * 说明：Windows 下 `ego-browser nodejs` 可能将 `console.log` 输出到 `stderr`，
+ * 因此需同时扫描 `stdout` 与 `stderr`。
+ * @param {string} [stdout]
+ * @param {string} [stderr]
+ * @returns {object | null}
  */
-export function parseEgoDriverOutput(stdout) {
+export function parseEgoDriverOutput(stdout, stderr = '') {
   const marker = '__GEMINI_ULTRA_EGO_RESULT__:';
-  const lines = String(stdout || '').split(/\r?\n/);
+  const combined = [stdout, stderr]
+    .filter((part) => typeof part === 'string' && part.length > 0)
+    .join('\n');
+  if (!combined) return null;
+
+  const lines = combined.split(/\r?\n/);
   for (let i = lines.length - 1; i >= 0; i -= 1) {
     const idx = lines[i].indexOf(marker);
     if (idx !== -1) {
       const jsonPart = lines[i].slice(idx + marker.length).trim();
-      return JSON.parse(jsonPart);
+      if (!jsonPart) continue;
+      try {
+        return JSON.parse(jsonPart);
+      } catch {
+        // 忽略非合法 JSON 碎片，继续向前检索
+      }
     }
   }
   return null;
@@ -362,7 +380,7 @@ export async function dispatchViaEgoBrowser(options) {
   fs.writeFileSync(scriptPath, buildEgoDispatchScript({ taskId, prompt }), 'utf8');
 
   const scriptUrl = pathToFileURL(path.resolve(scriptPath)).href;
-  const entryExpr = `await import('${scriptUrl}')`;
+  const entryExpr = `await import(${JSON.stringify(scriptUrl)})`;
 
   try {
     const { stdout, stderr } = await execFileAsync(
@@ -375,7 +393,7 @@ export async function dispatchViaEgoBrowser(options) {
       },
     );
 
-    const parsed = parseEgoDriverOutput(stdout);
+    const parsed = parseEgoDriverOutput(stdout, stderr);
     if (!parsed) {
       return {
         ok: false,
@@ -388,7 +406,7 @@ export async function dispatchViaEgoBrowser(options) {
     }
     return parsed;
   } catch (err) {
-    const parsed = parseEgoDriverOutput(err.stdout);
+    const parsed = parseEgoDriverOutput(err.stdout, err.stderr);
     if (parsed) return parsed;
     return {
       ok: false,

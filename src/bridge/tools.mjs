@@ -291,11 +291,28 @@ export function createBridgeToolExecutor(context) {
     const lines = content.split(/\r?\n/);
     const totalLines = lines.length;
 
-    const startLine = args?.startLine ? Math.max(1, Number.parseInt(args.startLine, 10)) : 1;
-    const endLine = args?.endLine ? Math.min(totalLines, Number.parseInt(args.endLine, 10)) : totalLines;
+    const parseLineBound = (rawVal, name, defaultVal) => {
+      if (rawVal === undefined || rawVal === null) {
+        return defaultVal;
+      }
+      if (typeof rawVal === 'boolean' || (typeof rawVal === 'string' && !rawVal.trim())) {
+        throw new Error(`无效行号范围: ${name}=${rawVal}`);
+      }
+      const num = typeof rawVal === 'number' ? rawVal : Number(rawVal);
+      if (!Number.isInteger(num) || num < 1) {
+        throw new Error(`无效行号范围: ${name} 必须为 >= 1 的整数，实际为 ${rawVal}`);
+      }
+      return num;
+    };
 
-    if (Number.isNaN(startLine) || Number.isNaN(endLine) || endLine < startLine) {
-      throw new Error(`无效行号范围: startLine=${args?.startLine}, endLine=${args?.endLine}`);
+    const startLine = parseLineBound(args?.startLine, 'startLine', 1);
+    const requestedEndLine = parseLineBound(args?.endLine, 'endLine', totalLines);
+    if (requestedEndLine < startLine) {
+      throw new Error(`无效行号范围: startLine=${startLine}, endLine=${requestedEndLine}`);
+    }
+    const endLine = Math.min(totalLines, requestedEndLine);
+    if (endLine < startLine) {
+      throw new Error(`无效行号范围: startLine=${startLine}, endLine=${endLine}`);
     }
 
     const slice = lines.slice(startLine - 1, endLine).join('\n');
@@ -557,6 +574,31 @@ export function createBridgeToolExecutor(context) {
       throw new Error('summary 必须为非空字符串');
     }
 
+    const readJsonIfExists = (filePath) => {
+      if (!fs.existsSync(filePath)) return null;
+      try {
+        const raw = fs.readFileSync(filePath, 'utf8');
+        return raw.trim() ? JSON.parse(raw) : null;
+      } catch {
+        return null;
+      }
+    };
+
+    const metaFile = path.join(tasksDir, `${taskId}.meta.json`);
+    const targetFile = path.join(tasksDir, `${taskId}.json`);
+    const existingMeta = readJsonIfExists(metaFile);
+    if (existingMeta && ALLOWED_TASK_STATUSES.has(existingMeta.status)) {
+      const err = new Error(`任务 ${taskId} 已处于终态 (${existingMeta.status})，拒绝迟到回传覆写`);
+      err.code = 'TASK_ALREADY_TERMINAL';
+      throw err;
+    }
+    const existingResult = readJsonIfExists(targetFile);
+    if (existingResult && ALLOWED_TASK_STATUSES.has(existingResult.status)) {
+      const err = new Error(`任务 ${taskId} 结果已落盘并处于终态 (${existingResult.status})，拒绝重复覆写`);
+      err.code = 'TASK_ALREADY_TERMINAL';
+      throw err;
+    }
+
     const record = {
       taskId,
       status,
@@ -569,7 +611,6 @@ export function createBridgeToolExecutor(context) {
       reportedAt: new Date().toISOString(),
     };
 
-    const targetFile = path.join(tasksDir, `${taskId}.json`);
     writeJsonAtomic(targetFile, record);
     return {
       saved: true,
