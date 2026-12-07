@@ -1,6 +1,6 @@
 {
   "name": "gemini-ultra-worker",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "将 Google AI Ultra 20x 网页端额度封装为受控外部子代理与本地 Streamable HTTP Bridge 的 Antigravity 插件",
   "type": "module",
   "scripts": {

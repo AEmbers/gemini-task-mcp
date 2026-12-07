@@ -26,7 +26,7 @@ const PROJECT_ROOT = path.resolve(__dirname, '../..');
 const BRIDGE_ENTRY = path.join(PROJECT_ROOT, 'src', 'bridge', 'server.mjs');
 
 const SERVER_NAME = 'gemini-ultra-worker';
-const SERVER_VERSION = '0.1.0';
+const SERVER_VERSION = '0.2.0';
 
 /** MCP 工具列表定义 */
 export const MCP_TOOLS = [
