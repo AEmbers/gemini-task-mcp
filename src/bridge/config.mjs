@@ -40,7 +40,7 @@ export const DEFAULT_BRIDGE_CONFIG = Object.freeze({
   port: 37820,
   allowedRoots: [],
   tunnelUrl: '',
-  bridgeDisplayName: 'Gemini Ultra Worker Bridge',
+  bridgeDisplayName: 'Gemini Task',
   extraBlockedPatterns: [],
   oauthClients: [],
   toolPolicies: DEFAULT_TOOL_POLICIES,

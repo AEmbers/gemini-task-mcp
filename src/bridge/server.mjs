@@ -354,6 +354,7 @@ export async function createBridgeServer(options = {}) {
     if (method === 'initialize') {
       const sessionId = sessionHeader || crypto.randomUUID();
       sessions.add(sessionId);
+      const cfg = getEffectiveConfig();
       return {
         status: 200,
         headers: { 'mcp-session-id': sessionId },
@@ -365,6 +366,7 @@ export async function createBridgeServer(options = {}) {
             capabilities: { tools: {} },
             serverInfo: {
               name: SERVER_NAME,
+              title: cfg.bridgeDisplayName,
               version: SERVER_VERSION,
             },
           },

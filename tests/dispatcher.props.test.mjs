@@ -85,7 +85,7 @@ describe('Dispatcher 协议/状态机/并发锁属性测试与 MCP Stdio 测试'
     for (let i = 0; i < 120; i += 1) {
       const taskId = `guw_${randomToken(rng, 6)}_${i}`;
       const bridgeDisplayName = i % 5 === 0 ? undefined : `Bridge-${randomToken(rng, 4)}`;
-      const expectedBridge = bridgeDisplayName || 'Gemini Ultra Worker Bridge';
+      const expectedBridge = bridgeDisplayName || 'Gemini Task';
       const allowedRoot = path.join(tempDir, `repo-${i}`);
       const mode = rng() > 0.5 ? 'read_only' : 'read_write';
       const goal = `完成模块 ${randomToken(rng, 6)} 分析与验证`;
@@ -117,14 +117,14 @@ describe('Dispatcher 协议/状态机/并发锁属性测试与 MCP Stdio 测试'
     }
   });
 
-  it('默认 bridgeDisplayName 对齐为 Gemini Ultra Worker Bridge 且 Ego 派单脚本在输入前切换至 Task 模式', () => {
-    assert.equal(DEFAULT_BRIDGE_CONFIG.bridgeDisplayName, 'Gemini Ultra Worker Bridge');
+  it('默认 bridgeDisplayName 对齐为 Gemini Task 且 Ego 派单脚本在输入前切换至 Task 模式', () => {
+    assert.equal(DEFAULT_BRIDGE_CONFIG.bridgeDisplayName, 'Gemini Task');
     const rec = createTaskRecord({ allowedRoot: tempDir, goal: '默认名称校验' });
-    assert.equal(rec.bridgeDisplayName, 'Gemini Ultra Worker Bridge');
+    assert.equal(rec.bridgeDisplayName, 'Gemini Task');
 
     const script = buildEgoDispatchScript({
       taskId: rec.taskId,
-      prompt: '@Gemini Ultra Worker Bridge hello',
+      prompt: '@Gemini Task hello',
     });
     const switchIdx = script.indexOf('switch to Gemini Task mode');
     const focusIdx = script.indexOf('focus Gemini prompt input');
@@ -745,6 +745,7 @@ describe('Dispatcher 协议/状态机/并发锁属性测试与 MCP Stdio 测试'
       assert.ok(script.includes('await task.adopt('), `seed=${seed} case=${i} 缺少 task.adopt 复用已有页签`);
       assert.ok(
         script.includes(`"legacySpacePrefix":"${LEGACY_EGO_SPACE_PREFIX}"`) &&
+        script.includes('s.name === "gemini-ultra-worker"') &&
         script.includes('await oldTask.finish({ keep: [] })'),
         `seed=${seed} case=${i} 缺少历史孤儿 Space 自动清理逻辑`,
       );

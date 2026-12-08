@@ -21,7 +21,7 @@ export const GEMINI_WEB_URL = 'https://gemini.google.com/app';
 /** 并发上限锁：同一时间仅允许 1 个活跃网页端派单任务，防止并发撞单与触发风控 */
 export const MAX_DISPATCH_CONCURRENCY = 1;
 /** 单一常驻复用的 Ego TaskSpace 名称 */
-export const FIXED_EGO_SPACE_NAME = 'gemini-ultra-worker';
+export const FIXED_EGO_SPACE_NAME = 'Gemini Task';
 /** 历史遗留按 taskId 命名的孤儿 Ego TaskSpace 前缀 */
 export const LEGACY_EGO_SPACE_PREFIX = 'gemini-ultra-worker-guw_';
 
@@ -151,7 +151,12 @@ try {
 const spaces = await listTaskSpaces();
 const legacyCleaned = [];
 for (const s of spaces) {
-  if (s && typeof s.name === "string" && s.name !== PAYLOAD.spaceName && s.name.startsWith(PAYLOAD.legacySpacePrefix)) {
+  if (
+    s &&
+    typeof s.name === "string" &&
+    s.name !== PAYLOAD.spaceName &&
+    (s.name === "gemini-ultra-worker" || s.name.startsWith(PAYLOAD.legacySpacePrefix))
+  ) {
     try {
       const oldTask = await acquireSpaceByEntry(s);
       await oldTask.finish({ keep: [] });

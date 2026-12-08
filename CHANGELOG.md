@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### 统一网页端 Bridge 显示名与 Ego 固定 Space 名称为 `Gemini Task` (#6)
+- 将 `DEFAULT_BRIDGE_CONFIG.bridgeDisplayName`、`sidecars/ultra_companion` 默认显示名与 MCP `initialize` `serverInfo.title` 统一为 `Gemini Task`。
+- 将 Ego 固定复用 Space 名称 `FIXED_EGO_SPACE_NAME` 更新为 `Gemini Task`，并同步清理遗留的 `gemini-ultra-worker` 与 `gemini-ultra-worker-guw_*` 孤儿 Space。
+- 同步更新 `tests/dispatcher.props.test.mjs` 默认 `bridgeDisplayName` 与单 Space 复用清理断言。
+
 ### 重命名插件与 MCP Server 为 `gemini-task` (#5)
 - 将 `plugin.json` 重命名为 `"name": "gemini-task"`、`"displayName": "Gemini Task"`；
 - 将 `mcp_config.json`、`scripts/install-local.ps1` 与 `src/mcp/server.mjs` 的 MCP 键名与服务标识改为 `mcp` / `gemini-task`（Antigravity 宿主拼接为 `gemini-task_mcp`，最长工具全名 47 字符 <= 64 字符）；

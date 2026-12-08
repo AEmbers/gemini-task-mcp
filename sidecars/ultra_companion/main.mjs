@@ -62,7 +62,7 @@ function buildSafeBridgeSnapshot(cfg) {
     version: '0.2.0',
     host: cfg.host || '127.0.0.1',
     port: cfg.port || 37820,
-    bridgeDisplayName: cfg.bridgeDisplayName || 'Gemini Ultra Worker Bridge',
+    bridgeDisplayName: cfg.bridgeDisplayName || 'Gemini Task',
     allowedRoots: Array.isArray(cfg.allowedRoots) ? [...cfg.allowedRoots] : [],
     tunnelUrl: cleanTunnel,
     mcpEndpoint: cleanTunnel ? `${cleanTunnel}/mcp` : '',

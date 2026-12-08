@@ -806,7 +806,7 @@ export function renderCompanionHtml() {
             host: '127.0.0.1',
             port: 37820,
             version: '-',
-            bridgeDisplayName: 'Gemini Ultra Worker Bridge',
+            bridgeDisplayName: 'Gemini Task',
             allowedRoots: [],
             tunnelUrl: '',
             mcpEndpoint: '',
