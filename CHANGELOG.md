@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### 重命名插件与 MCP Server 为 `gemini-task` (#5)
+- 将 `plugin.json` 重命名为 `"name": "gemini-task"`、`"displayName": "Gemini Task"`；
+- 将 `mcp_config.json`、`scripts/install-local.ps1` 与 `src/mcp/server.mjs` 的 MCP 键名与服务标识改为 `mcp` / `gemini-task`（Antigravity 宿主拼接为 `gemini-task_mcp`，最长工具全名 47 字符 <= 64 字符）；
+- 同步更新 `rules/AGENTS.md` 与 `tests/dispatcher.props.test.mjs` 断言（保留网页端 `Gemini Ultra Worker Bridge` 名称免重绑）。
+
 ### 单一固定 Ego TaskSpace 复用与孤儿空间清理 (#4)
 - 修复 `src/dispatcher/ego-driver.mjs`：不再按 `taskId` 每次新建 `gemini-ultra-worker-<taskId>` Space；改为固定复用唯一的常驻 Space（`FIXED_EGO_SPACE_NAME = 'gemini-ultra-worker'`），按 `ownership` 自动 `claimTaskSpace` / `takeOverTaskSpace` / `taskSpace` 并 `adopt` 既有页签，派单前自动扫描并关闭所有遗留的 `gemini-ultra-worker-guw_*` 孤儿 Space（`finish({ keep: [] })`）。
 - 在 `tests/dispatcher.props.test.mjs` 新增 100 组确定性属性测试验证单 Space 复用与孤儿空间清理逻辑。

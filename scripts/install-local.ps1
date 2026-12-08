@@ -3,7 +3,7 @@
     一键将 gemini-ultra-worker 部署到本机 Antigravity 插件目录，并保留已有 .local 运行时配置与数据。
 #>
 param(
-    [string]$TargetDir = (Join-Path $env:USERPROFILE ".gemini\config\plugins\gemini-ultra-worker")
+    [string]$TargetDir = (Join-Path $env:USERPROFILE ".gemini\config\plugins\gemini-task")
 )
 
 $ErrorActionPreference = "Stop"
@@ -66,7 +66,7 @@ foreach ($Item in $ItemsToCopy) {
 $McpServerEntry = Join-Path $TargetDir "src\mcp\server.mjs"
 $McpConfigObj = @{
     mcpServers = @{
-        "ultra" = @{
+        "mcp" = @{
             command = "node"
             args = @($McpServerEntry)
         }

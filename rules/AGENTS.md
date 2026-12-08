@@ -22,7 +22,7 @@
 3. 严格遵守 `maxConcurrency = 1`，严禁连发撞单；严禁把密钥、`.env` 或凭据文件纳入上下文。
 
 ## 3. 内联 Lazy MCP 参数速查（免读 Schema 直接 `call_mcp_tool`）
-- **ServerName**：`"gemini-ultra-worker_ultra"`
+- **ServerName**：`"gemini-task_mcp"`
 - **`gemini_ultra_doctor`**：`{}` — 验活 Bridge、隧道、白名单与并发槽。
 - **`gemini_ultra_dispatch`**：
   - 必填：`allowedRoot`（必须在 `allowedRoots` 白名单内，如 `"D:/dev/gemineko-control"`）、`goal`（清晰具体的任务目标与约束）

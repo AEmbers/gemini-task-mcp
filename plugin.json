@@ -1,6 +1,6 @@
 {
-  "name": "gemini-ultra-worker",
-  "displayName": "Gemini Ultra 20x 外部子代理",
+  "name": "gemini-task",
+  "displayName": "Gemini Task",
   "version": "0.2.0",
   "description": "将 Google AI Ultra 20x 网页端额度封装为受控外部子代理与本地 Streamable HTTP Bridge，支持白名单目录隔离、高危命令拦截、结构化审计与任务结果闭环回传。",
   "suggestedPrompts": [

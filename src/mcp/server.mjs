@@ -25,7 +25,7 @@ const __dirname = path.dirname(__filename);
 const PROJECT_ROOT = path.resolve(__dirname, '../..');
 const BRIDGE_ENTRY = path.join(PROJECT_ROOT, 'src', 'bridge', 'server.mjs');
 
-const SERVER_NAME = 'gemini-ultra-worker';
+const SERVER_NAME = 'gemini-task';
 const SERVER_VERSION = '0.2.0';
 
 /** 默认等待任务落盘超时毫秒数（15 分钟） */

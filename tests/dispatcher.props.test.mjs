@@ -263,7 +263,7 @@ describe('Dispatcher 协议/状态机/并发锁属性测试与 MCP Stdio 测试'
 
     try {
       const init = await rpc(1, 'initialize', { protocolVersion: '2024-11-05' });
-      assert.equal(init.result.serverInfo.name, 'gemini-ultra-worker');
+      assert.equal(init.result.serverInfo.name, 'gemini-task');
 
       const list = await rpc(2, 'tools/list');
       const names = list.result.tools.map((t) => t.name);
@@ -315,8 +315,8 @@ describe('Dispatcher 协议/状态机/并发锁属性测试与 MCP Stdio 测试'
     const installScript = fs.readFileSync(path.join(PROJECT_ROOT, 'scripts', 'install-local.ps1'), 'utf8');
     const serverKeys = Object.keys(mcpConfig.mcpServers || {});
 
-    assert.deepEqual(serverKeys, ['ultra']);
-    assert.ok(installScript.includes('"ultra" = @{'), 'install-local.ps1 必须使用短 server key "ultra"');
+    assert.deepEqual(serverKeys, ['mcp']);
+    assert.ok(installScript.includes('"mcp" = @{'), 'install-local.ps1 必须使用短 server key "mcp"');
     assert.ok(!installScript.includes('"gemini-ultra-worker" = @{'), '严禁在 install-local.ps1 回退超长 server key');
 
     // 从 src/mcp/server.mjs 动态导入工具定义做全量长度断言
