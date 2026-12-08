@@ -12,6 +12,8 @@ import {
   buildEgoDispatchScript,
   ConcurrencyGuard,
   ConcurrencyLimitError,
+  FIXED_EGO_SPACE_NAME,
+  LEGACY_EGO_SPACE_PREFIX,
   parseEgoDriverOutput,
   readEgoDriverResultFile,
 } from '../src/dispatcher/ego-driver.mjs';
@@ -714,5 +716,38 @@ describe('Dispatcher 协议/状态机/并发锁属性测试与 MCP Stdio 测试'
     const statusPayload = JSON.parse(statusRes.result.content[0].text);
     assert.equal(statusPayload.status, TASK_STATES.COMPLETED);
     assert.equal(statusPayload.lateResultRecovered, true);
+  });
+
+  it('属性 C（100 组）：关联 AEmbers/gemini-ultra-worker#4 — 固定复用单一 Ego Space 且自动清理历史孤儿 Space', () => {
+    const seed = 20261241;
+    const rng = createRng(seed);
+
+    for (let i = 0; i < 100; i += 1) {
+      const taskId = `guw_space_${i}_${randomToken(rng, 6)}`;
+      const script = buildEgoDispatchScript({
+        taskId,
+        prompt: `@Bridge task ${randomToken(rng, 6)}`,
+      });
+
+      assert.equal(
+        script.includes(`"spaceName":"${FIXED_EGO_SPACE_NAME}"`),
+        true,
+        `seed=${seed} case=${i} 缺少固定 spaceName=${FIXED_EGO_SPACE_NAME}`,
+      );
+      assert.equal(
+        script.includes(`gemini-ultra-worker-${taskId}`),
+        false,
+        `seed=${seed} case=${i} 不应按 taskId 创建新 Space`,
+      );
+      assert.ok(script.includes('await listTaskSpaces()'), `seed=${seed} case=${i} 缺少 listTaskSpaces() 探测`);
+      assert.ok(script.includes('claimTaskSpace(entry.id)'), `seed=${seed} case=${i} 缺少 claimTaskSpace 复用`);
+      assert.ok(script.includes('takeOverTaskSpace(entry.id)'), `seed=${seed} case=${i} 缺少 takeOverTaskSpace 接管`);
+      assert.ok(script.includes('await task.adopt('), `seed=${seed} case=${i} 缺少 task.adopt 复用已有页签`);
+      assert.ok(
+        script.includes(`"legacySpacePrefix":"${LEGACY_EGO_SPACE_PREFIX}"`) &&
+        script.includes('await oldTask.finish({ keep: [] })'),
+        `seed=${seed} case=${i} 缺少历史孤儿 Space 自动清理逻辑`,
+      );
+    }
   });
 });

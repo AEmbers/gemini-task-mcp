@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### 单一固定 Ego TaskSpace 复用与孤儿空间清理 (#4)
+- 修复 `src/dispatcher/ego-driver.mjs`：不再按 `taskId` 每次新建 `gemini-ultra-worker-<taskId>` Space；改为固定复用唯一的常驻 Space（`FIXED_EGO_SPACE_NAME = 'gemini-ultra-worker'`），按 `ownership` 自动 `claimTaskSpace` / `takeOverTaskSpace` / `taskSpace` 并 `adopt` 既有页签，派单前自动扫描并关闭所有遗留的 `gemini-ultra-worker-guw_*` 孤儿 Space（`finish({ keep: [] })`）。
+- 在 `tests/dispatcher.props.test.mjs` 新增 100 组确定性属性测试验证单 Space 复用与孤儿空间清理逻辑。
+
 ### 超时续命与 Ego 派单解析修复 (#3)
 - 修复 `src/mcp/server.mjs`：`gemini_ultra_dispatch` 默认 `waitTimeoutMs` 由 `180000`（3 分钟）提升至 `900000`（15 分钟，上限 `1800000`），新增 `computeEffectiveDeadline` 与 Bridge 审计日志活跃自动续命（最长 30 分钟），防止跨文件长任务执行途中被误杀。
 - 增强 `handleStatus`：当历史/超时任务因 `async_wait_timeout` / `wait_timeout` 先记为 `failed`，但随后收到 `report_task_result` 终态结果落盘时，自动恢复真实终态并标记 `lateResultRecovered: true`。
