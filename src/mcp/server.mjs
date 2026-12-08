@@ -28,6 +28,15 @@ const BRIDGE_ENTRY = path.join(PROJECT_ROOT, 'src', 'bridge', 'server.mjs');
 const SERVER_NAME = 'gemini-ultra-worker';
 const SERVER_VERSION = '0.2.0';
 
+/** 默认等待任务落盘超时毫秒数（15 分钟） */
+export const DEFAULT_WAIT_TIMEOUT_MS = 900_000;
+/** 单次派单可配置的最大基础等待超时毫秒数（30 分钟） */
+export const MAX_WAIT_TIMEOUT_MS = 1_800_000;
+/** 检测到 Bridge 活跃调用后的续命窗口（5 分钟） */
+export const DEFAULT_ACTIVITY_EXTEND_MS = 300_000;
+/** 含自动续命在内的兜底总超时上限（30 分钟） */
+export const DEFAULT_MAX_TOTAL_TIMEOUT_MS = 1_800_000;
+
 /** MCP 工具列表定义 */
 export const MCP_TOOLS = [
   {
@@ -115,8 +124,8 @@ export const MCP_TOOLS = [
         },
         waitTimeoutMs: {
           type: 'integer',
-          description: '同步等待结果落盘超时毫秒数，默认 180000',
-          default: 180000,
+          description: '同步等待结果落盘基础超时毫秒数，默认 900000（15 分钟），且只要本地 Bridge 仍有活跃工具调用将自动续命（最长 30 分钟）',
+          default: 900000,
         },
         dryRun: {
           type: 'boolean',
@@ -244,14 +253,89 @@ export function readAuditTail(auditLogPath, limit = 20) {
 }
 
 /**
- * 等待 `.local/tasks/<taskId>.json` 落盘，并同步更新 `.meta.json` 状态。
+ * 根据最近一次 Bridge 活动时间戳计算当前有效截止时间（支持活跃自动续命且受硬上限约束）。
+ * @param {{
+ *   startedAtMs: number,
+ *   currentDeadlineMs: number,
+ *   lastActivityMs: number | null | undefined,
+ *   activityExtendMs: number,
+ *   hardMaxDeadlineMs: number
+ * }} params
+ * @returns {number}
  */
-async function waitForTaskResultFile(tasksDir, taskId, timeoutMs, pollIntervalMs = 1500) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
+export function computeEffectiveDeadline({
+  startedAtMs,
+  currentDeadlineMs,
+  lastActivityMs,
+  activityExtendMs,
+  hardMaxDeadlineMs,
+}) {
+  const cappedCurrent = Math.min(hardMaxDeadlineMs, currentDeadlineMs);
+  if (
+    Number.isFinite(lastActivityMs) &&
+    lastActivityMs > startedAtMs &&
+    Number.isFinite(activityExtendMs) &&
+    activityExtendMs > 0
+  ) {
+    return Math.min(hardMaxDeadlineMs, Math.max(cappedCurrent, lastActivityMs + activityExtendMs));
+  }
+  return cappedCurrent;
+}
+
+function readFileMtimeMsSafe(filePath) {
+  if (typeof filePath !== 'string' || !filePath) return null;
+  try {
+    return fs.statSync(filePath).mtimeMs;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 等待 `.local/tasks/<taskId>.json` 落盘，并支持基于 Bridge 审计活动时间的自动续命。
+ * @param {string} tasksDir
+ * @param {string} taskId
+ * @param {number} timeoutMs
+ * @param {number} [pollIntervalMs=1500]
+ * @param {{
+ *   auditLogPath?: string,
+ *   getLastActivityMs?: () => (number | null | undefined),
+ *   activityExtendMs?: number,
+ *   maxTotalTimeoutMs?: number,
+ *   now?: () => number
+ * }} [options]
+ */
+export async function waitForTaskResultFile(tasksDir, taskId, timeoutMs, pollIntervalMs = 1500, options = {}) {
+  const nowFn = typeof options?.now === 'function' ? options.now : Date.now;
+  const startedAtMs = nowFn();
+  const maxTotalTimeoutMs = Number.isFinite(options?.maxTotalTimeoutMs) && options.maxTotalTimeoutMs > 0
+    ? Math.max(timeoutMs, options.maxTotalTimeoutMs)
+    : Math.max(timeoutMs, DEFAULT_MAX_TOTAL_TIMEOUT_MS);
+  const activityExtendMs = Number.isFinite(options?.activityExtendMs) && options.activityExtendMs >= 0
+    ? options.activityExtendMs
+    : DEFAULT_ACTIVITY_EXTEND_MS;
+  const hardMaxDeadlineMs = startedAtMs + maxTotalTimeoutMs;
+  let deadline = Math.min(hardMaxDeadlineMs, startedAtMs + timeoutMs);
+
+  const getLastActivityMs = typeof options?.getLastActivityMs === 'function'
+    ? options.getLastActivityMs
+    : () => readFileMtimeMsSafe(options?.auditLogPath);
+
+  while (nowFn() < deadline) {
     const bundle = readTaskBundle(tasksDir, taskId);
     if (bundle.result) {
       return bundle.result;
+    }
+    const lastActivityMs = getLastActivityMs();
+    deadline = computeEffectiveDeadline({
+      startedAtMs,
+      currentDeadlineMs: deadline,
+      lastActivityMs,
+      activityExtendMs,
+      hardMaxDeadlineMs,
+    });
+    if (nowFn() >= deadline) {
+      break;
     }
     await new Promise((r) => setTimeout(r, pollIntervalMs));
   }
@@ -456,7 +540,19 @@ export function createMcpServerCore(options = {}) {
     const mode = args?.mode === 'read_write' ? 'read_write' : 'read_only';
     const isAsync = Boolean(args?.async);
     const dryRun = Boolean(args?.dryRun);
-    const waitTimeoutMs = Math.min(Math.max(Number(args?.waitTimeoutMs) || 180_000, minWaitTimeoutMs), 600_000);
+    const waitTimeoutMs = Math.min(
+      Math.max(Number(args?.waitTimeoutMs) || DEFAULT_WAIT_TIMEOUT_MS, minWaitTimeoutMs),
+      MAX_WAIT_TIMEOUT_MS,
+    );
+    const waitOptions = {
+      auditLogPath: paths.auditLogPath,
+      activityExtendMs: Number.isFinite(options.activityExtendMs)
+        ? options.activityExtendMs
+        : DEFAULT_ACTIVITY_EXTEND_MS,
+      maxTotalTimeoutMs: Number.isFinite(options.maxTotalTimeoutMs)
+        ? Math.max(waitTimeoutMs, options.maxTotalTimeoutMs)
+        : Math.max(waitTimeoutMs, DEFAULT_MAX_TOTAL_TIMEOUT_MS),
+    };
 
     // 创建任务记录（queued）并申请并发锁
     let record = createTaskRecord({
@@ -526,7 +622,7 @@ export function createMcpServerCore(options = {}) {
           releaseGuard();
         } else {
           // 后台监听结果落盘；若超时则先将 .meta.json 推进到终态 failed 再释放并发锁
-          void waitForTaskResultFile(paths.tasksDir, record.taskId, waitTimeoutMs, pollIntervalMs)
+          void waitForTaskResultFile(paths.tasksDir, record.taskId, waitTimeoutMs, pollIntervalMs, waitOptions)
             .then((res) => {
               const latest = readTaskBundle(paths.tasksDir, record.taskId).meta || record;
               if (TERMINAL_STATES.has(latest.status)) {
@@ -565,7 +661,7 @@ export function createMcpServerCore(options = {}) {
       }
 
       // 同步等待 .local/tasks/<taskId>.json 落盘
-      const result = await waitForTaskResultFile(paths.tasksDir, record.taskId, waitTimeoutMs, pollIntervalMs);
+      const result = await waitForTaskResultFile(paths.tasksDir, record.taskId, waitTimeoutMs, pollIntervalMs, waitOptions);
       if (!result) {
         record = transitionTaskState(record, TASK_STATES.FAILED, 'wait_timeout');
         saveTaskMeta(paths.tasksDir, record);
@@ -611,12 +707,23 @@ export function createMcpServerCore(options = {}) {
     if (args?.taskId) {
       const bundle = readTaskBundle(paths.tasksDir, args.taskId);
       const metaStatus = bundle.meta?.status;
-      const effectiveStatus = TERMINAL_STATES.has(metaStatus)
-        ? metaStatus
-        : (bundle.result?.status || metaStatus || 'unknown');
+      const isTimeoutMeta =
+        metaStatus === TASK_STATES.FAILED &&
+        (bundle.meta?.lastReason === 'async_wait_timeout' || bundle.meta?.lastReason === 'wait_timeout');
+      const lateResultRecovered = Boolean(
+        isTimeoutMeta &&
+        bundle.result?.status &&
+        TERMINAL_STATES.has(bundle.result.status),
+      );
+      const effectiveStatus = lateResultRecovered
+        ? bundle.result.status
+        : TERMINAL_STATES.has(metaStatus)
+          ? metaStatus
+          : (bundle.result?.status || metaStatus || 'unknown');
       return mcpTextResult({
         taskId: bundle.taskId,
         status: effectiveStatus,
+        ...(lateResultRecovered ? { lateResultRecovered: true } : {}),
         meta: bundle.meta,
         result: bundle.result,
         recentAudit,

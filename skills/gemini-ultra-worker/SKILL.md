@@ -19,7 +19,7 @@ description: 将 Google AI Ultra 20x 网页端额度封装为受控外部子代�
   - `action: "start" | "stop" | "status"`：启停与查询后台 Bridge 服务；
   - `action: "configure_roots"`：配置最小权限 `allowedRoots`、公网 `tunnelUrl` 与 `bridgeDisplayName`；
   - `action: "audit_tail"`：查看 `.local/audit.jsonl` 最近操作与安全拦截审计轨迹。
-- `gemini_ultra_dispatch`：创建唯一 `taskId`、校验状态机与 `maxConcurrency = 1` 并发锁，经 `ego-browser` 投递任务（支持 `async: true` 后台监听落盘或 `dryRun: true` 协议预演）。
+- `gemini_ultra_dispatch`：创建唯一 `taskId`、校验状态机与 `maxConcurrency = 1` 并发锁，经 `ego-browser` 投递任务（支持 `async: true` 后台监听落盘或 `dryRun: true` 协议预演；默认 `waitTimeoutMs` 为 `900000` 即 15 分钟，Bridge 持续活跃时自动续命至最长 30 分钟）。
 - `gemini_ultra_status` / `gemini_ultra_result`：查询任务生命周期与最终落盘结果。
 
 ---

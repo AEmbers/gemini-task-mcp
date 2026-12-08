@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### 超时续命与 Ego 派单解析修复 (#3)
+- 修复 `src/mcp/server.mjs`：`gemini_ultra_dispatch` 默认 `waitTimeoutMs` 由 `180000`（3 分钟）提升至 `900000`（15 分钟，上限 `1800000`），新增 `computeEffectiveDeadline` 与 Bridge 审计日志活跃自动续命（最长 30 分钟），防止跨文件长任务执行途中被误杀。
+- 增强 `handleStatus`：当历史/超时任务因 `async_wait_timeout` / `wait_timeout` 先记为 `failed`，但随后收到 `report_task_result` 终态结果落盘时，自动恢复真实终态并标记 `lateResultRecovered: true`。
+- 修复 `src/dispatcher/ego-driver.mjs`：为 `buildEgoDispatchScript` 增加 `resultFilePath` 直接落盘与顶层 `try/catch`（`EGO_SCRIPT_EXCEPTION`），`dispatchViaEgoBrowser` 优先读取结果文件再回退 `stdout`/`stderr` 解析，根治 Windows 下 `EGO_OUTPUT_UNPARSABLE`。
+- 补充 `computeEffectiveDeadline`、`readEgoDriverResultFile`、Bridge 活跃续命与迟到结果恢复属性/集成测试，并同步更新 `rules/AGENTS.md` 与 `SKILL.md`。
+
 ### 调度规则优化 (#2)
 - 升级 `rules/AGENTS.md`：明确固定使用纯 Task 模式积极外派（覆盖 `read_only` 调研与 `read_write` 编码/重构/补测试），强化子代理强制优先路由。
 - 新增通道故障自愈闭环：遇 Bridge 未启动或隧道掉线等可修复故障时，强制先派内置 `Model: "flash"` 子代理修复通道并验活，再由网页端 Task 执行主任务，避免静默回退消耗主控额度。

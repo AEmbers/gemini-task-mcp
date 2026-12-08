@@ -26,7 +26,7 @@
 - **`gemini_ultra_doctor`**：`{}` — 验活 Bridge、隧道、白名单与并发槽。
 - **`gemini_ultra_dispatch`**：
   - 必填：`allowedRoot`（必须在 `allowedRoots` 白名单内，如 `"D:/dev/gemineko-control"`）、`goal`（清晰具体的任务目标与约束）
-  - 常用可选：`mode`（`"read_only"` | `"read_write"`，按需传）、`contextFiles`（`string[]` 建议优先阅读文件）、`acceptanceCriteria`（`string[]` 验收清单）、`async`（`boolean`，长任务建议 `true` 立即返回 `taskId` 避免阻塞）、`waitTimeoutMs`（默认 `180000`）
+  - 常用可选：`mode`（`"read_only"` | `"read_write"`，按需传）、`contextFiles`（`string[]` 建议优先阅读文件）、`acceptanceCriteria`（`string[]` 验收清单）、`async`（`boolean`，长任务建议 `true` 立即返回 `taskId` 避免阻塞）、`waitTimeoutMs`（默认 `900000` 即 15 分钟，Bridge 持续活跃时自动续命至最长 30 分钟）
 - **`gemini_ultra_status`**：`{ taskId?: string, auditLimit?: number }` — 查任务状态与审计日志。
 - **`gemini_ultra_result`**：`{ taskId: string }` — 读取 `.local/tasks/<taskId>.json` 结构化结果。
 - **`gemini_ultra_bridge_control`**：`{ action: "status" | "start" | "stop" | "audit_tail" | "configure_roots", allowedRoots?: string[], tunnelUrl?: string, bridgeDisplayName?: string, lines?: number }` — 启停 Bridge 或更新配置。

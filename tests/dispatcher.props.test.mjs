@@ -13,6 +13,7 @@ import {
   ConcurrencyGuard,
   ConcurrencyLimitError,
   parseEgoDriverOutput,
+  readEgoDriverResultFile,
 } from '../src/dispatcher/ego-driver.mjs';
 import {
   ALLOWED_TRANSITIONS,
@@ -26,7 +27,14 @@ import {
   TERMINAL_STATES,
   transitionTaskState,
 } from '../src/dispatcher/protocol.mjs';
-import { createMcpServerCore, readAuditTail } from '../src/mcp/server.mjs';
+import {
+  computeEffectiveDeadline,
+  createMcpServerCore,
+  DEFAULT_WAIT_TIMEOUT_MS,
+  MAX_WAIT_TIMEOUT_MS,
+  readAuditTail,
+  waitForTaskResultFile,
+} from '../src/mcp/server.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -565,5 +573,146 @@ describe('Dispatcher 协议/状态机/并发锁属性测试与 MCP Stdio 测试'
       const parsed = parseEgoDriverOutput(out, err);
       assert.deepEqual(parsed, payload, `seed=${seed} case=${i} parseEgoDriverOutput 解析不一致`);
     }
+  });
+
+  it('属性 A（120 组）：关联 AEmbers/gemini-ultra-worker#3 — computeEffectiveDeadline 活跃续命单调且受硬上限约束', () => {
+    const seed = 20261239;
+    const rng = createRng(seed);
+
+    assert.equal(DEFAULT_WAIT_TIMEOUT_MS, 900_000);
+    assert.equal(MAX_WAIT_TIMEOUT_MS, 1_800_000);
+
+    for (let i = 0; i < 120; i += 1) {
+      const startedAtMs = 1_700_000_000_000 + Math.floor(rng() * 1_000_000);
+      const baseTimeout = 60_000 + Math.floor(rng() * 600_000);
+      const currentDeadlineMs = startedAtMs + baseTimeout;
+      const extendMs = 30_000 + Math.floor(rng() * 300_000);
+      const hardMaxDeadlineMs = startedAtMs + baseTimeout + Math.floor(rng() * 1_200_000);
+
+      // 分支 1：有晚于 startedAtMs 的活跃事件
+      const activeAt = startedAtMs + 1 + Math.floor(rng() * (baseTimeout + 300_000));
+      const nextActive = computeEffectiveDeadline({
+        startedAtMs,
+        currentDeadlineMs,
+        lastActivityMs: activeAt,
+        activityExtendMs: extendMs,
+        hardMaxDeadlineMs,
+      });
+      const expectedActive = Math.min(hardMaxDeadlineMs, Math.max(Math.min(hardMaxDeadlineMs, currentDeadlineMs), activeAt + extendMs));
+      assert.equal(nextActive, expectedActive, `seed=${seed} case=${i} 活跃续命计算偏差`);
+      assert.ok(nextActive <= hardMaxDeadlineMs, `seed=${seed} case=${i} 超过 hardMaxDeadlineMs`);
+      assert.ok(nextActive >= Math.min(hardMaxDeadlineMs, currentDeadlineMs), `seed=${seed} case=${i} 活跃续命不应缩短原 deadline`);
+
+      // 分支 2：无活跃或历史残留时间戳（<= startedAtMs / null / NaN）绝不延长
+      const inactiveCandidates = [startedAtMs, startedAtMs - 5000, 0, null, undefined, Number.NaN];
+      const inactiveAt = pick(rng, inactiveCandidates);
+      const nextInactive = computeEffectiveDeadline({
+        startedAtMs,
+        currentDeadlineMs,
+        lastActivityMs: inactiveAt,
+        activityExtendMs: extendMs,
+        hardMaxDeadlineMs,
+      });
+      assert.equal(
+        nextInactive,
+        Math.min(hardMaxDeadlineMs, currentDeadlineMs),
+        `seed=${seed} case=${i} 无活跃事件不应延长 deadline`,
+      );
+    }
+  });
+
+  it('属性 B（100 组）：关联 AEmbers/gemini-ultra-worker#3 — Ego 脚本异常兜底、resultFilePath 直写与读回容错', () => {
+    const seed = 20261240;
+    const rng = createRng(seed);
+    const resultDir = path.join(tempDir, 'ego-result-files');
+    fs.mkdirSync(resultDir, { recursive: true });
+
+    for (let i = 0; i < 100; i += 1) {
+      const taskId = `guw_p9_${i}_${randomToken(rng, 5)}`;
+      const resultFilePath = path.join(resultDir, `dispatch-${taskId}.result.json`);
+      const script = buildEgoDispatchScript({
+        taskId,
+        prompt: `@Bridge goal ${randomToken(rng, 6)}`,
+        resultFilePath,
+      });
+
+      assert.ok(script.includes('import fs from "node:fs";'), `seed=${seed} case=${i} 缺少 fs 导入`);
+      assert.ok(script.includes('fs.writeFileSync(PAYLOAD.resultFilePath'), `seed=${seed} case=${i} 缺少 resultFilePath 直写`);
+      assert.ok(script.includes('reason: "EGO_SCRIPT_EXCEPTION"'), `seed=${seed} case=${i} 缺少顶层异常捕获`);
+
+      const payload = {
+        ok: rng() > 0.4,
+        status: pick(rng, ['running', 'needs_human_action', 'failed']),
+        taskId,
+        note: `中文-${randomToken(rng, 6)}`,
+      };
+      fs.writeFileSync(resultFilePath, JSON.stringify(payload), 'utf8');
+      assert.deepEqual(readEgoDriverResultFile(resultFilePath), payload, `seed=${seed} case=${i} 合法 JSON 读取不一致`);
+
+      // 损坏/空/不存在文件必须安全返回 null
+      const badPath = path.join(resultDir, `bad-${taskId}.result.json`);
+      const badContent = pick(rng, ['', '   \n', '{broken json', '123', '"just string"']);
+      fs.writeFileSync(badPath, badContent, 'utf8');
+      assert.equal(readEgoDriverResultFile(badPath), null, `seed=${seed} case=${i} 非对象/损坏结果应返回 null`);
+      assert.equal(readEgoDriverResultFile(path.join(resultDir, `missing-${taskId}.json`)), null);
+    }
+  });
+
+  it('集成测试（Issue #3）：waitForTaskResultFile 支持 Bridge 活动续命，且 handleStatus 可恢复超时后迟到终态结果', async () => {
+    const caseRoot = path.join(tempDir, 'late-recover');
+    const tasksDir = path.join(caseRoot, '.local', 'tasks');
+    const auditLogPath = path.join(caseRoot, '.local', 'audit.jsonl');
+    const configPath = path.join(caseRoot, '.local', 'local.config.json');
+    fs.mkdirSync(tasksDir, { recursive: true });
+    fs.writeFileSync(auditLogPath, '{"init":true}\n', 'utf8');
+
+    // 1. 验证 waitForTaskResultFile 在基础 40ms 超时内靠模拟活动续命成功等到 90ms 后才落盘的结果
+    const taskId = 'guw_ext_001_abc';
+    const startMs = Date.now();
+    let simulatedActivityMs = startMs + 10;
+
+    setTimeout(() => {
+      simulatedActivityMs = Date.now();
+    }, 20);
+    setTimeout(() => {
+      writeJsonAtomic(path.join(tasksDir, `${taskId}.json`), {
+        taskId,
+        status: TASK_STATES.COMPLETED,
+        summary: '靠 Bridge 活动续命等待成功',
+      });
+    }, 90);
+
+    const waited = await waitForTaskResultFile(tasksDir, taskId, 40, 15, {
+      auditLogPath,
+      getLastActivityMs: () => simulatedActivityMs,
+      activityExtendMs: 120,
+      maxTotalTimeoutMs: 500,
+    });
+    assert.ok(waited, '活动续命期间应等到迟到落盘的结果');
+    assert.equal(waited.status, TASK_STATES.COMPLETED);
+
+    // 2. 验证 handleStatus 对因超时先标记 failed (async_wait_timeout) 但随后有 .json 终态的任务自动恢复
+    const lateTaskId = 'guw_late_002_xyz';
+    let rec = createTaskRecord({ taskId: lateTaskId, allowedRoot: caseRoot, goal: '迟到结果恢复验证' });
+    rec = transitionTaskState(rec, TASK_STATES.DISPATCHED, 'dispatched');
+    rec = transitionTaskState(rec, TASK_STATES.RUNNING, 'running');
+    rec = transitionTaskState(rec, TASK_STATES.FAILED, 'async_wait_timeout');
+    saveTaskMeta(tasksDir, rec);
+    writeJsonAtomic(path.join(tasksDir, `${lateTaskId}.json`), {
+      taskId: lateTaskId,
+      status: TASK_STATES.COMPLETED,
+      summary: '实际已完成',
+    });
+
+    const core = createMcpServerCore({ projectRoot: caseRoot, configPath });
+    const statusRes = await core.handleJsonRpcMessage({
+      jsonrpc: '2.0',
+      id: 99,
+      method: 'tools/call',
+      params: { name: 'gemini_ultra_status', arguments: { taskId: lateTaskId } },
+    });
+    const statusPayload = JSON.parse(statusRes.result.content[0].text);
+    assert.equal(statusPayload.status, TASK_STATES.COMPLETED);
+    assert.equal(statusPayload.lateResultRecovered, true);
   });
 });
