@@ -225,11 +225,11 @@ export function buildDispatchPrompt(options) {
   const modeRule = mode === 'read_only'
     ? [
         '- **工作模式**: 只读调研 (`read_only`)',
-        '- **可用工具**: 仅使用只读工具 `list_directory`、`read_file`、`search_files`、`git_status`、`git_diff` 查看目录与代码，末尾调用 `report_task_result` 回传结果；不要调用 `write_file`、`edit_file` 或 `run_command`。',
+        `- **可用工具**: 仅使用只读工具 \`list_directory\`、\`read_file\`、\`search_files\`、\`git_status\`、\`git_diff\` 查看目录与代码，末尾调用 \`report_task_result\` 回传结果；不要调用 \`write_file\`、\`edit_file\` 或 \`run_command\`。每次调用工具时请一并传入 \`taskId: "${taskId}"\`。`,
       ].join('\n')
     : [
         '- **工作模式**: 工程协作 (`read_write`)',
-        '- **可用工具**: 可在工作目录内使用 `list_directory`、`read_file`、`search_files`、`git_status`、`git_diff`、`write_file`、`edit_file`、`run_command`；修改后请运行相关测试或检查命令确认结果。',
+        `- **可用工具**: 可在工作目录内使用 \`list_directory\`、\`read_file\`、\`search_files\`、\`git_status\`、\`git_diff\`、\`write_file\`、\`edit_file\`、\`run_command\`；修改后请运行相关测试或检查命令确认结果。每次调用工具时请一并传入 \`taskId: "${taskId}"\`。`,
       ].join('\n');
 
   const contextLines = contextFiles.length > 0

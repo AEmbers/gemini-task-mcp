@@ -12,6 +12,11 @@ const DEFAULT_COMMAND_TIMEOUT_MS = 30_000;
 const MAX_COMMAND_TIMEOUT_MS = 120_000;
 const TASK_ID_REGEX = /^[A-Za-z0-9][A-Za-z0-9_-]{2,63}$/;
 const ALLOWED_TASK_STATUSES = new Set(['completed', 'failed', 'needs_human_action']);
+const READ_ONLY_FORBIDDEN_TOOLS = new Set(['write_file', 'edit_file', 'run_command']);
+const TASK_ID_SCHEMA_PROP = {
+  type: 'string',
+  description: '当前派单任务单号（用于多会话并发工作区隔离、只读门禁与独立心跳续命）',
+};
 
 /**
  * 截断过长命令输出，避免响应体膨胀。
@@ -62,6 +67,7 @@ export const BRIDGE_TOOL_DEFINITIONS = [
         path: { type: 'string', description: '目标目录绝对路径' },
         recursive: { type: 'boolean', description: '是否递归列出', default: false },
         maxEntries: { type: 'integer', description: '最大返回条目数，默认 200', default: 200 },
+        taskId: TASK_ID_SCHEMA_PROP,
       },
     },
   },
@@ -82,6 +88,7 @@ export const BRIDGE_TOOL_DEFINITIONS = [
         path: { type: 'string', description: '目标文件绝对路径' },
         startLine: { type: 'integer', description: '起始行号（从 1 开始）' },
         endLine: { type: 'integer', description: '结束行号（含）' },
+        taskId: TASK_ID_SCHEMA_PROP,
       },
     },
   },
@@ -103,6 +110,7 @@ export const BRIDGE_TOOL_DEFINITIONS = [
         query: { type: 'string', description: '搜索关键字或正则表达式' },
         isRegex: { type: 'boolean', description: '是否按正则解析 query', default: false },
         maxResults: { type: 'integer', description: '最大命中行数，默认 100', default: 100 },
+        taskId: TASK_ID_SCHEMA_PROP,
       },
     },
   },
@@ -121,6 +129,7 @@ export const BRIDGE_TOOL_DEFINITIONS = [
       required: ['cwd'],
       properties: {
         cwd: { type: 'string', description: 'Git 仓库根目录绝对路径' },
+        taskId: TASK_ID_SCHEMA_PROP,
       },
     },
   },
@@ -141,6 +150,7 @@ export const BRIDGE_TOOL_DEFINITIONS = [
         cwd: { type: 'string', description: 'Git 仓库根目录绝对路径' },
         staged: { type: 'boolean', description: '是否查看暂存区差异', default: false },
         filePath: { type: 'string', description: '可选限定单文件路径' },
+        taskId: TASK_ID_SCHEMA_PROP,
       },
     },
   },
@@ -160,6 +170,7 @@ export const BRIDGE_TOOL_DEFINITIONS = [
       properties: {
         path: { type: 'string', description: '目标文件绝对路径' },
         content: { type: 'string', description: '完整文件内容' },
+        taskId: TASK_ID_SCHEMA_PROP,
       },
     },
   },
@@ -181,6 +192,7 @@ export const BRIDGE_TOOL_DEFINITIONS = [
         target: { type: 'string', description: '待替换的精确原文片段' },
         replacement: { type: 'string', description: '替换后的新文本' },
         replaceAll: { type: 'boolean', description: '是否替换所有匹配项', default: false },
+        taskId: TASK_ID_SCHEMA_PROP,
       },
     },
   },
@@ -201,6 +213,7 @@ export const BRIDGE_TOOL_DEFINITIONS = [
         command: { type: 'string', description: '待执行的命令字符串' },
         cwd: { type: 'string', description: '工作目录（必须在 allowedRoots 内）' },
         timeoutMs: { type: 'integer', description: '超时时间毫秒，默认 30000，上限 120000' },
+        taskId: TASK_ID_SCHEMA_PROP,
       },
     },
   },
@@ -242,14 +255,69 @@ export const BRIDGE_TOOL_DEFINITIONS = [
 
 /**
  * 创建绑定动态配置读取器与 tasksDir 的 Bridge 工具执行器。
- * @param {{ getConfig: () => object, tasksDir: string }} context
+ * 支持按 `args.taskId` 进行工作区作用域隔离、只读任务写拦截与独立心跳上报。
+ * @param {{
+ *   getConfig: () => object,
+ *   tasksDir: string,
+ *   resolveTaskContext?: (taskId: string) => (object | null),
+ *   onTaskActivity?: (taskId: string, toolName: string) => void,
+ * }} context
  */
 export function createBridgeToolExecutor(context) {
-  const { getConfig, tasksDir } = context;
+  const { getConfig, tasksDir, resolveTaskContext, onTaskActivity } = context;
 
-  async function listDirectory(args) {
+  function readMetaFallback(taskId) {
+    if (!tasksDir) return null;
+    const metaFile = path.join(tasksDir, `${taskId}.meta.json`);
+    if (!fs.existsSync(metaFile)) return null;
+    try {
+      const raw = fs.readFileSync(metaFile, 'utf8').trim();
+      return raw ? JSON.parse(raw) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function resolveScopedRootsAndEnforceMode(toolName, args, config) {
+    const rawTaskId = typeof args?.taskId === 'string' ? args.taskId.trim() : '';
+    if (!rawTaskId) {
+      return { taskId: null, taskCtx: null };
+    }
+    const taskId = assertValidTaskId(rawTaskId);
+    const taskCtx = (typeof resolveTaskContext === 'function' ? resolveTaskContext(taskId) : null)
+      || readMetaFallback(taskId);
+
+    if (taskCtx && taskCtx.mode === 'read_only' && READ_ONLY_FORBIDDEN_TOOLS.has(toolName)) {
+      throw new SecurityError(
+        `只读任务 (${taskId}, mode=read_only) 禁止调用写入或命令工具: ${toolName}`,
+        'TASK_READ_ONLY_VIOLATION',
+      );
+    }
+
+    return { taskId, taskCtx };
+  }
+
+  function assertScopedAllowedPath(targetPath, config, taskCtx, taskId) {
+    const resolvedGlobal = assertAllowedPath(targetPath, config.allowedRoots);
+    if (taskCtx && typeof taskCtx.allowedRoot === 'string' && taskCtx.allowedRoot.trim()) {
+      try {
+        return assertAllowedPath(targetPath, [taskCtx.allowedRoot]);
+      } catch (err) {
+        if (err instanceof SecurityError) {
+          throw new SecurityError(
+            `任务作用域越界：任务 ${taskId} 仅授权访问 ${taskCtx.allowedRoot}，拒绝访问 ${targetPath}`,
+            err.code === 'PATH_SENSITIVE_BLOCKED' ? err.code : 'TASK_SCOPE_VIOLATION',
+          );
+        }
+        throw err;
+      }
+    }
+    return resolvedGlobal;
+  }
+
+  async function listDirectory(args, scope) {
     const config = getConfig();
-    const dirPath = assertAllowedPath(args?.path, config.allowedRoots);
+    const dirPath = assertScopedAllowedPath(args?.path, config, scope.taskCtx, scope.taskId);
     const recursive = Boolean(args?.recursive);
     const maxEntries = Math.min(Math.max(Number(args?.maxEntries) || 200, 1), 2000);
 
@@ -284,9 +352,9 @@ export function createBridgeToolExecutor(context) {
     return { path: dirPath, entries, count: entries.length, truncated };
   }
 
-  async function readFile(args) {
+  async function readFile(args, scope) {
     const config = getConfig();
-    const filePath = assertAllowedPath(args?.path, config.allowedRoots);
+    const filePath = assertScopedAllowedPath(args?.path, config, scope.taskCtx, scope.taskId);
     const content = fs.readFileSync(filePath, 'utf8');
     const lines = content.split(/\r?\n/);
     const totalLines = lines.length;
@@ -325,9 +393,9 @@ export function createBridgeToolExecutor(context) {
     };
   }
 
-  async function searchFiles(args) {
+  async function searchFiles(args, scope) {
     const config = getConfig();
-    const rootDir = assertAllowedPath(args?.root, config.allowedRoots);
+    const rootDir = assertScopedAllowedPath(args?.root, config, scope.taskCtx, scope.taskId);
     const query = args?.query;
     if (typeof query !== 'string' || !query.length) {
       throw new Error('query 必须为非空字符串');
@@ -397,9 +465,9 @@ export function createBridgeToolExecutor(context) {
     return { root: rootDir, query, matches, count: matches.length, truncated };
   }
 
-  async function gitStatus(args) {
+  async function gitStatus(args, scope) {
     const config = getConfig();
-    const cwd = assertAllowedPath(args?.cwd, config.allowedRoots);
+    const cwd = assertScopedAllowedPath(args?.cwd, config, scope.taskCtx, scope.taskId);
     const { stdout, stderr } = await execFileAsync('git', ['status', '--short', '--branch', '--untracked-files=all'], {
       cwd,
       timeout: 15_000,
@@ -408,13 +476,13 @@ export function createBridgeToolExecutor(context) {
     return { cwd, stdout, stderr };
   }
 
-  async function gitDiff(args) {
+  async function gitDiff(args, scope) {
     const config = getConfig();
-    const cwd = assertAllowedPath(args?.cwd, config.allowedRoots);
+    const cwd = assertScopedAllowedPath(args?.cwd, config, scope.taskCtx, scope.taskId);
     const gitArgs = ['diff'];
     if (args?.staged) gitArgs.push('--staged');
     if (args?.filePath) {
-      const safeFile = assertAllowedPath(args.filePath, config.allowedRoots);
+      const safeFile = assertScopedAllowedPath(args.filePath, config, scope.taskCtx, scope.taskId);
       gitArgs.push('--', safeFile);
     }
     const { stdout, stderr } = await execFileAsync('git', gitArgs, {
@@ -427,9 +495,9 @@ export function createBridgeToolExecutor(context) {
     return { cwd, stdout: out.text, truncated: out.truncated, stderr };
   }
 
-  async function writeFile(args) {
+  async function writeFile(args, scope) {
     const config = getConfig();
-    const filePath = assertAllowedPath(args?.path, config.allowedRoots);
+    const filePath = assertScopedAllowedPath(args?.path, config, scope.taskCtx, scope.taskId);
     if (typeof args?.content !== 'string') {
       throw new Error('content 必须为字符串');
     }
@@ -443,9 +511,9 @@ export function createBridgeToolExecutor(context) {
     };
   }
 
-  async function editFile(args) {
+  async function editFile(args, scope) {
     const config = getConfig();
-    const filePath = assertAllowedPath(args?.path, config.allowedRoots);
+    const filePath = assertScopedAllowedPath(args?.path, config, scope.taskCtx, scope.taskId);
     const target = args?.target;
     const replacement = args?.replacement;
     const replaceAll = Boolean(args?.replaceAll);
@@ -480,9 +548,9 @@ export function createBridgeToolExecutor(context) {
     };
   }
 
-  async function runCommand(args) {
+  async function runCommand(args, scope) {
     const config = getConfig();
-    const cwd = assertAllowedPath(args?.cwd, config.allowedRoots);
+    const cwd = assertScopedAllowedPath(args?.cwd, config, scope.taskCtx, scope.taskId);
     const command = assertSafeCommand(args?.command, config.extraBlockedPatterns);
 
     const requestedTimeout = Number.parseInt(args?.timeoutMs, 10);
@@ -645,6 +713,16 @@ export function createBridgeToolExecutor(context) {
       err.code = 'UNKNOWN_TOOL';
       throw err;
     }
-    return await fn(args || {});
+    const safeArgs = args || {};
+    const config = getConfig();
+    const scope = resolveScopedRootsAndEnforceMode(toolName, safeArgs, config);
+    if (scope.taskId && typeof onTaskActivity === 'function') {
+      onTaskActivity(scope.taskId, toolName);
+    }
+    const result = await fn(safeArgs, scope);
+    if (scope.taskId && typeof onTaskActivity === 'function') {
+      onTaskActivity(scope.taskId, toolName);
+    }
+    return result;
   };
 }

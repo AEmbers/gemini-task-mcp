@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### 多会话多工作区弹性并发调度与隔离升级 (#7)
+- **跨进程弹性并发调度器（`src/bridge/scheduler.mjs` & `src/bridge/lock.mjs`）**：基于 `.local/scheduler.lock` 与 `.local/scheduler-state.json` 实现跨进程共享调度，默认 `maxConcurrency = 5`、健康期动态扩至 `maxDynamicConcurrency = 9`（硬上限 9），超限自动进入跨进程 FIFO 队列等待；支持风控/人机验证自动退避冷却及 PID 存活/租约 TTL 僵尸槽自动回收，`doctor` 与 `status` 实时暴露全局调度状态。
+- **Ego 投递短锁与多标签页真并发（`src/dispatcher/ego-driver.mjs` & `src/mcp/server.mjs`）**：通过 `.local/ego-delivery.lock` 串行化投递瞬间并立即释放；`planEgoTabAllocation` 与 `task.finish({ keep: keepLabels })` 严格保留所有其他正在并发运行的活跃任务页签，并在释放投递锁前完成 `tabTargetId` 原子绑定，杜绝多并发抢占覆盖。
+- **跨进程原子配置与单实例启动锁（`src/bridge/config.mjs` & `src/mcp/server.mjs`）**：为 `.local/local.config.json` 引入跨进程文件锁 `mutateConfigAtomic` / `updateAllowedRootsAtomic`，`gemini_ultra_bridge_control` 新增 `add_roots`、`remove_roots` 与 `configure_roots(merge: true)`；`bridge_control(action="start")` 引入 `.local/bridge-start.lock` 防止多会话并发竞态争抢端口 `37820`。
+- **Bridge 按 `taskId` 作用域隔离与定向插话（`src/bridge/tools.mjs`、`src/bridge/companion.mjs`、`sidecars/ultra_companion/`）**：为 9 个 Bridge 工具补充可选 `taskId` 参数，强制将路径限定在各自任务 `allowedRoot` 内、`read_only` 任务硬拒写/命令工具、按 `taskId` 写入独立 `.heartbeat.json` 心跳续命防串台，并支持 Companion 侧边栏按 `taskId` 定向插话。
+- **并发与属性测试（`tests/concurrency.props.test.mjs`）**：新增 8 项测试覆盖弹性调度状态机、6 子进程并发增量白名单、跨仓作用域越权、独立心跳续命、多 Tab 保留、定向插话、4 子进程单实例启动与 `tabTargetId` 锁内绑定时序（全量 8 套件 50 项测试 100% 通过）。
+
 ### 统一网页端 Bridge 显示名与 Ego 固定 Space 名称为 `Gemini Task` (#6)
 - 将 `DEFAULT_BRIDGE_CONFIG.bridgeDisplayName`、`sidecars/ultra_companion` 默认显示名与 MCP `initialize` `serverInfo.title` 统一为 `Gemini Task`。
 - 将 Ego 固定复用 Space 名称 `FIXED_EGO_SPACE_NAME` 更新为 `Gemini Task`，并同步清理遗留的 `gemini-ultra-worker` 与 `gemini-ultra-worker-guw_*` 孤儿 Space。

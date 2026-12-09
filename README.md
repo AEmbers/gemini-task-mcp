@@ -14,9 +14,9 @@
   - 内置 `sidecars/ultra_companion` Web UI 与 SSE 实时状态流，支持按 `read` / `write` / `exec` 分类切换 `auto` / `ask` / `deny` 审批策略、会话同类放行与工作区白名单管理。
   - 支持任务执行中途插话队列：可发送「普通补充（`supplement`）」或高优先级「转向打断（`interrupt`）」，通过后续 `tools/call` 返回结果按序送达并支持未消费撤回。
 - **Antigravity Stdio MCP 调度与 Ego 驱动**：
-  - 在 `mcp_config.json` 中以短服务名 `ultra` 注册，暴露 `gemini_ultra_doctor`、`gemini_ultra_bridge_control`、`gemini_ultra_dispatch`、`gemini_ultra_status`、`gemini_ultra_result` 5 个工具（拼接后全名不超过 64 字符）。
-  - 内置 `maxConcurrency = 1` 并发上限锁与严格状态机（`queued -> dispatched -> running -> completed | failed | needs_human_action`）。
-  - 复用本机 Ego Lite 登录态，遇到登录页或验证码立即停止并移交人工处理。
+  - 在 `mcp_config.json` 中以短服务名 `mcp` 注册（插件名 `gemini-task`，拼接后 `gemini-task_mcp`），暴露 `gemini_ultra_doctor`、`gemini_ultra_bridge_control`、`gemini_ultra_dispatch`、`gemini_ultra_status`、`gemini_ultra_result` 5 个工具（拼接后全名不超过 64 字符）。
+  - 内置跨进程弹性并发调度器（默认 `maxConcurrency = 5`、健康期动态扩至 `maxDynamicConcurrency = 9`、超限进入跨进程 FIFO 队列、风控退避冷却与 PID/租约僵尸槽回收）、严格状态机（`queued -> dispatched -> running -> completed | failed | needs_human_action`）与按 `taskId` 隔离的工作区作用域/只读门禁。
+  - 复用本机 Ego Lite 登录态，支持投递短锁 + 独立多标签页并发（绝不误杀其他活跃任务页签），遇到登录页或验证码立即停止并移交人工处理。
 
 ## 快速开始
 
@@ -29,7 +29,7 @@
 powershell -ExecutionPolicy Bypass -File .\scripts\install-local.ps1
 ```
 
-该脚本会将插件同步至 `~/.gemini/config/plugins/gemini-ultra-worker`，自动保留已存在的 `.local/local.config.json` 与历史审计/任务数据，并写入指向部署目录的 `mcp_config.json`。
+该脚本会将插件同步至 `~/.gemini/config/plugins/gemini-task`，自动保留已存在的 `.local/local.config.json` 与历史审计/任务数据，并写入指向部署目录的 `mcp_config.json`。
 
 ### 2. 运行测试
 
@@ -39,7 +39,7 @@ npm test
 
 ### 3. 启动本地 Bridge 与公网隧道
 
-1. 配置允许操作的工作区白名单（通过 MCP 工具 `gemini_ultra_bridge_control` 的 `configure_roots` 或编辑 `.local/local.config.json`）。
+1. 配置允许操作的工作区白名单（通过 MCP 工具 `gemini_ultra_bridge_control` 的 `add_roots` / `configure_roots(merge=true)` 原子增量添加，或编辑 `.local/local.config.json`）。
 2. 启动本地 Bridge：`npm run bridge`（或通过 `gemini_ultra_bridge_control(action="start")`）。
 3. 启动 Cloudflare Tunnel：
    ```powershell
@@ -59,7 +59,7 @@ gemini-ultra-worker/
 ├── sidecars/ultra_companion/ # Antigravity 右侧边栏审批伴侣 Sidecar 与 Web UI
 ├── skills/gemini-ultra-worker/SKILL.md
 ├── scripts/install-local.ps1
-├── tests/               # 7 个测试套件 / 37 项用例（含确定性属性测试与 HTTP/Stdio 端到端测试）
+├── tests/               # 8 个测试套件 / 50 项用例（含跨进程并发、确定性属性测试与 HTTP/Stdio 端到端测试）
 ├── CHANGELOG.md
 ├── plugin.json
 └── mcp_config.json
@@ -67,4 +67,4 @@ gemini-ultra-worker/
 
 ## 版本记录
 
-详见 [CHANGELOG.md](CHANGELOG.md)。v0.2.0 新增右侧边栏审批伴侣 Sidecar、中途插话队列（普通补充/转向打断）、6 项冗余消除与 7 项形式化反例修复（P1–P7），并通过全部 37 项测试。
+详见 [CHANGELOG.md](CHANGELOG.md)。最新进展包括多会话多工作区弹性并发调度器（默认 5 / 弹性最高 9 / 超限 FIFO 排队）、`taskId` 作用域与心跳隔离、跨进程原子白名单与单实例启动锁，并通过全部 8 个套件 50 项自动化测试。

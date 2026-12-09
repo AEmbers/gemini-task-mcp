@@ -7,8 +7,8 @@ description: 将 Google AI Ultra 20x 网页端额度封装为受控外部子代�
 
 本插件采用「**Antigravity Stdio MCP 调度器 + `ego-browser` 网页驱动 + 本地受控 Streamable HTTP Bridge**」三段式闭环架构：
 1. Antigravity 主控通过 `gemini_ultra_*` MCP 工具下发标准化任务单；
-2. `ego-driver` 复用本机 Ego Lite 已登录的 `gemini.google.com/app` 会话自动投递 `@Gemineko Local Bridge` 任务指令；
-3. Gemini 网页端通过公网 HTTPS 隧道回调本地 Bridge（`POST /mcp`）读写白名单代码、跑测试，并在结束前调用 `report_task_result` 将结构化结果原子落盘至 `.local/tasks/<taskId>.json`。
+2. `ego-driver` 复用本机 Ego Lite 已登录的 `gemini.google.com/app` 会话，通过短互斥锁在固定 `"Gemini Task"` Space 内自动投递 `@Gemini Task` 任务指令并支持独立多标签页真并发；
+3. Gemini 网页端通过公网 HTTPS 隧道回调本地 Bridge（`POST /mcp`）按 `taskId` 作用域读写各自授权工作区代码、跑测试，并在结束前调用 `report_task_result` 将结构化结果原子落盘至 `.local/tasks/<taskId>.json`。
 
 ---
 
@@ -16,10 +16,10 @@ description: 将 Google AI Ultra 20x 网页端额度封装为受控外部子代�
 
 - `gemini_ultra_doctor`：一键自检 Node.js 版本、本地 Bridge `/health`、`cloudflared` / `tunnelUrl` 连通性、`allowedRoots` 白名单及 `ego-browser.exe`。
 - `gemini_ultra_bridge_control`：
-  - `action: "start" | "stop" | "status"`：启停与查询后台 Bridge 服务；
-  - `action: "configure_roots"`：配置最小权限 `allowedRoots`、公网 `tunnelUrl` 与 `bridgeDisplayName`；
+  - `action: "start" | "stop" | "status"`：启停（带跨进程单实例启动锁，防并发抢占端口 `37820`）与查询后台 Bridge 服务；
+  - `action: "add_roots" | "remove_roots" | "configure_roots"`：在跨进程文件锁保护下原子增量追加/移除或配置 `allowedRoots`（`configure_roots` 支持 `merge: true`）、公网 `tunnelUrl` 与 `bridgeDisplayName`；
   - `action: "audit_tail"`：查看 `.local/audit.jsonl` 最近操作与安全拦截审计轨迹。
-- `gemini_ultra_dispatch`：创建唯一 `taskId`、校验状态机与 `maxConcurrency = 1` 并发锁，经 `ego-browser` 投递任务（支持 `async: true` 后台监听落盘或 `dryRun: true` 协议预演；默认 `waitTimeoutMs` 为 `900000` 即 15 分钟，Bridge 持续活跃时自动续命至最长 30 分钟）。
+- `gemini_ultra_dispatch`：创建唯一 `taskId`、向跨进程弹性并发调度器申请槽位（默认 `maxConcurrency = 5`、健康期动态扩至最高 `9`，超限自动 FIFO 排队，支持风控退避冷却与僵尸槽回收），经 `ego-browser` 在独立标签页投递任务（支持 `async: true` 后台监听落盘或 `dryRun: true` 协议预演；默认 `waitTimeoutMs` 为 `900000` 即 15 分钟，按 `taskId` 独立心跳活跃续命最长 30 分钟）。
 - `gemini_ultra_status` / `gemini_ultra_result`：查询任务生命周期与最终落盘结果。
 
 ---
@@ -29,7 +29,7 @@ description: 将 Google AI Ultra 20x 网页端额度封装为受控外部子代�
 > 注意：Google 网页端云服务无法直连 `127.0.0.1`，必须通过 HTTPS 隧道将本地 Bridge 暴露给你的专属 Bearer Token 鉴权端点。
 
 ### 第 1 步：初始化配置文件并配置白名单目录
-1. 运行 `gemini_ultra_bridge_control(action="configure_roots", allowedRoots=["D:/dev/your-repo"])`；
+1. 运行 `gemini_ultra_bridge_control(action="add_roots", allowedRoots=["D:/dev/your-repo"])`（原子增量添加，不覆盖已有目录）；
 2. 插件会自动在插件目录 `.local/local.config.json` 生成高熵 64 位随机 `token`（严禁外泄或提交到 Git）。
 
 ### 第 2 步：启动本地 Bridge 与 Cloudflare HTTPS 隧道
@@ -49,7 +49,7 @@ description: 将 Google AI Ultra 20x 网页端额度封装为受控外部子代�
 1. 在 Ego Lite 浏览器中打开 `https://gemini.google.com/app` 并确保已登录你的 Google AI Ultra 账号；
 2. 打开左侧或左下角 **设置（Settings） -> 关联应用 / Connected Apps（或 MCP Servers / Extensions）**；
 3. 新增自定义 MCP Server，按以下信息填写：
-   - **名称（Display Name）**：`Gemineko Local Bridge`（须与配置 `bridgeDisplayName` 一致，派单 Prompt 会自动带 `@Gemineko Local Bridge`）
+   - **名称（Display Name）**：`Gemini Task`（须与配置 `bridgeDisplayName` 一致，派单 Prompt 会自动带 `@Gemini Task`）
    - **Endpoint URL**：`<你的 tunnelUrl>/mcp`（例如 `https://xxxx.trycloudflare.com/mcp`）
    - **Authentication**：Bearer Token，粘贴 `.local/local.config.json` 中的 `token` 值
 4. 保存并启用该关联应用后，在 Antigravity 中运行 `gemini_ultra_doctor` 确认全绿即可开始派单。

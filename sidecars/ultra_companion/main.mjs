@@ -4,8 +4,9 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { loadOrInitConfig, saveConfigPatch } from '../../src/bridge/config.mjs';
-import { normalizePathForCompare } from '../../src/bridge/security.mjs';
+import { loadOrInitConfig, saveConfigPatch, updateAllowedRootsAtomic } from '../../src/bridge/config.mjs';
+import { isPidAlive, withFileLock } from '../../src/bridge/lock.mjs';
+import { createCrossProcessScheduler } from '../../src/bridge/scheduler.mjs';
 import { isLocalDirectRequest } from '../../src/bridge/server.mjs';
 import { renderCompanionHtml } from './ui.mjs';
 
@@ -129,6 +130,16 @@ export async function createCompanionSidecarServer(options = {}) {
     }
   }
 
+  function getOfflineScheduler() {
+    const { paths } = loadCfg();
+    return createCrossProcessScheduler({
+      statePath: paths.schedulerStatePath,
+      lockPath: paths.schedulerLockPath,
+      tasksDir: paths.tasksDir,
+      getConfig: () => loadCfg().config,
+    });
+  }
+
   async function startBridgeInternal() {
     const existing = await probeBridge();
     if (existing.running) {
@@ -136,45 +147,81 @@ export async function createCompanionSidecarServer(options = {}) {
     }
 
     const { config, paths } = loadCfg();
-    fs.mkdirSync(paths.localDir, { recursive: true });
-    cleanupManagedLogFd();
-    managedBridgeLogFd = fs.openSync(paths.bridgeLogPath, 'a');
+    return await withFileLock(
+      paths.bridgeStartLockPath,
+      async () => {
+        const secondProbe = await probeBridge();
+        if (secondProbe.running) {
+          return { running: true, alreadyRunning: true, host: secondProbe.host, port: secondProbe.port };
+        }
 
-    const child = spawn(process.execPath, [bridgeEntry], {
-      cwd: projectRoot,
-      env: { ...process.env },
-      windowsHide: true,
-      stdio: ['ignore', managedBridgeLogFd, managedBridgeLogFd],
-    });
+        if (fs.existsSync(paths.pidPath)) {
+          try {
+            const pidData = JSON.parse(fs.readFileSync(paths.pidPath, 'utf8'));
+            const existingPid = Number(pidData?.pid);
+            if (isPidAlive(existingPid) && existingPid !== process.pid) {
+              const waitDeadline = Date.now() + 2500;
+              while (Date.now() < waitDeadline) {
+                const h = await probeBridge(600);
+                if (h.running) {
+                  return { running: true, alreadyRunning: true, host: h.host, port: h.port };
+                }
+                await sleep(150);
+              }
+            } else {
+              fs.unlinkSync(paths.pidPath);
+            }
+          } catch {
+            try {
+              fs.unlinkSync(paths.pidPath);
+            } catch {
+              // 忽略陈旧 pid 清理失败
+            }
+          }
+        }
 
-    managedBridgeChild = child;
-    let spawnError = null;
-    child.once('error', (err) => {
-      spawnError = err;
-    });
-    child.once('exit', () => {
-      if (managedBridgeChild === child) {
-        managedBridgeChild = null;
-      }
-      cleanupManagedLogFd();
-    });
+        fs.mkdirSync(paths.localDir, { recursive: true });
+        cleanupManagedLogFd();
+        managedBridgeLogFd = fs.openSync(paths.bridgeLogPath, 'a');
 
-    const deadline = Date.now() + 6000;
-    while (Date.now() < deadline) {
-      if (spawnError) {
-        throw spawnError;
-      }
-      if (!managedBridgeChild && child.exitCode !== null) {
-        throw new Error(`Bridge 进程意外退出 (exitCode=${child.exitCode})`);
-      }
-      const health = await probeBridge(800);
-      if (health.running) {
-        return { running: true, pid: child.pid, host: health.host, port: health.port };
-      }
-      await sleep(150);
-    }
+        const child = spawn(process.execPath, [bridgeEntry], {
+          cwd: projectRoot,
+          env: { ...process.env },
+          windowsHide: true,
+          stdio: ['ignore', managedBridgeLogFd, managedBridgeLogFd],
+        });
 
-    throw new Error(`Bridge 启动超时（期望监听 ${config.host}:${config.port}）`);
+        managedBridgeChild = child;
+        let spawnError = null;
+        child.once('error', (err) => {
+          spawnError = err;
+        });
+        child.once('exit', () => {
+          if (managedBridgeChild === child) {
+            managedBridgeChild = null;
+          }
+          cleanupManagedLogFd();
+        });
+
+        const deadline = Date.now() + 6000;
+        while (Date.now() < deadline) {
+          if (spawnError) {
+            throw spawnError;
+          }
+          if (!managedBridgeChild && child.exitCode !== null) {
+            throw new Error(`Bridge 进程意外退出 (exitCode=${child.exitCode})`);
+          }
+          const health = await probeBridge(800);
+          if (health.running) {
+            return { running: true, pid: child.pid, host: health.host, port: health.port };
+          }
+          await sleep(150);
+        }
+
+        throw new Error(`Bridge 启动超时（期望监听 ${config.host}:${config.port}）`);
+      },
+      { timeoutMs: 15_000, staleMs: 15_000 },
+    );
   }
 
   async function stopBridgeInternal() {
@@ -261,6 +308,7 @@ export async function createCompanionSidecarServer(options = {}) {
         ok: false,
         offline: true,
         bridge: buildSafeBridgeSnapshot(cfg),
+        scheduler: getOfflineScheduler().getStatus(),
         policies: cfg.toolPolicies,
         sessionApprovedCategories: [],
         pendingApprovals: [],
@@ -269,6 +317,15 @@ export async function createCompanionSidecarServer(options = {}) {
         deliveredInterjections: [],
         recentActivities: [],
         serverTime: new Date().toISOString(),
+      });
+      return true;
+    }
+
+    if (req.method === 'GET' && pathname === '/api/scheduler/status') {
+      sendJson(res, 200, {
+        ok: true,
+        offline: true,
+        ...getOfflineScheduler().getStatus(),
       });
       return true;
     }
@@ -316,22 +373,14 @@ export async function createCompanionSidecarServer(options = {}) {
       }
 
       const resolved = path.resolve(rawTargetPath);
-      const currentRoots = Array.isArray(cfg.allowedRoots) ? [...cfg.allowedRoots] : [];
-      let nextRoots;
-      if (action === 'add') {
-        if (!fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) {
-          sendJson(res, 400, { error: `目录不存在或不是有效目录: ${resolved}` });
-          return true;
-        }
-        const key = normalizePathForCompare(resolved);
-        nextRoots = currentRoots.some((r) => normalizePathForCompare(r) === key)
-          ? currentRoots
-          : [...currentRoots, resolved];
-      } else {
-        const key = normalizePathForCompare(resolved);
-        nextRoots = currentRoots.filter((r) => normalizePathForCompare(r) !== key);
+      if (action === 'add' && (!fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory())) {
+        sendJson(res, 400, { error: `目录不存在或不是有效目录: ${resolved}` });
+        return true;
       }
-      const saved = saveConfigPatch({ allowedRoots: nextRoots }, { projectRoot, configPath });
+      const saved = updateAllowedRootsAtomic(
+        { action, roots: [resolved] },
+        { projectRoot, configPath },
+      );
       sendJson(res, 200, { ok: true, offline: true, allowedRoots: saved.allowedRoots });
       return true;
     }
@@ -449,7 +498,7 @@ export async function createCompanionSidecarServer(options = {}) {
         return;
       }
 
-      if (reqUrl.pathname.startsWith('/api/companion/')) {
+      if (reqUrl.pathname.startsWith('/api/companion/') || reqUrl.pathname.startsWith('/api/scheduler/')) {
         if (!isLocalDirectRequest(req)) {
           sendJson(res, 403, { error: 'Forbidden', message: '仅允许本机直连访问伴侣接口' });
           return;

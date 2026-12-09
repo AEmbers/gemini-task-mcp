@@ -3,7 +3,9 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { loadOrInitConfig, saveConfigPatch } from '../bridge/config.mjs';
+import { loadOrInitConfig, saveConfigPatch, updateAllowedRootsAtomic } from '../bridge/config.mjs';
+import { isPidAlive, withFileLock } from '../bridge/lock.mjs';
+import { createSchedulerClient, readTaskHeartbeatMs } from '../bridge/scheduler.mjs';
 import { detectCloudflared, probeTunnelHealth, validateTunnelUrl } from '../bridge/tunnel.mjs';
 import {
   ConcurrencyGuard,
@@ -62,21 +64,26 @@ export const MCP_TOOLS = [
       properties: {
         action: {
           type: 'string',
-          enum: ['status', 'start', 'stop', 'audit_tail', 'configure_roots'],
-          description: '管理动作',
+          enum: ['status', 'start', 'stop', 'audit_tail', 'configure_roots', 'add_roots', 'remove_roots'],
+          description: '管理动作（支持原子增量 add_roots / remove_roots 与 configure_roots）',
         },
         allowedRoots: {
           type: 'array',
           items: { type: 'string' },
-          description: '当 action 为 configure_roots 时传入的目录白名单列表',
+          description: '目录白名单路径列表（configure_roots / add_roots / remove_roots 时生效）',
+        },
+        merge: {
+          type: 'boolean',
+          description: '仅 configure_roots 时生效：为 true 时在跨进程文件锁保护下与已有白名单原子合并，不覆盖其他工作区',
+          default: false,
         },
         tunnelUrl: {
           type: 'string',
-          description: '可选同步更新公网 HTTPS 隧道域名（configure_roots 时生效）',
+          description: '可选同步更新公网 HTTPS 隧道域名（configure_roots / add_roots 时生效）',
         },
         bridgeDisplayName: {
           type: 'string',
-          description: '可选同步更新 Gemini 关联应用显示名称（如 Gemineko Local Bridge）',
+          description: '可选同步更新 Gemini 关联应用显示名称（如 Gemini Task）',
         },
         lines: {
           type: 'integer',
@@ -88,7 +95,7 @@ export const MCP_TOOLS = [
   },
   {
     name: 'gemini_ultra_dispatch',
-    description: '创建标准派单任务单并通过 ego-browser 投递到 Google AI Ultra 网页端（内置并发上限锁 maxConcurrency=1），等待或异步监听 .local/tasks/<taskId>.json 结果。',
+    description: '创建标准派单任务单并通过 ego-browser 投递到 Google AI Ultra 网页端（跨进程弹性并发默认 5 / 动态最高 9 / 超限 FIFO 排队），等待或异步监听 .local/tasks/<taskId>.json 结果。',
     inputSchema: {
       type: 'object',
       required: ['allowedRoot', 'goal'],
@@ -319,14 +326,18 @@ export async function waitForTaskResultFile(tasksDir, taskId, timeoutMs, pollInt
 
   const getLastActivityMs = typeof options?.getLastActivityMs === 'function'
     ? options.getLastActivityMs
-    : () => readFileMtimeMsSafe(options?.auditLogPath);
+    : () => {
+        const hb = readTaskHeartbeatMs(tasksDir, taskId);
+        if (hb !== null) return hb;
+        return options?.auditLogPath ? readFileMtimeMsSafe(options.auditLogPath) : null;
+      };
 
   while (nowFn() < deadline) {
     const bundle = readTaskBundle(tasksDir, taskId);
     if (bundle.result) {
       return bundle.result;
     }
-    const lastActivityMs = getLastActivityMs();
+    const lastActivityMs = await Promise.resolve(getLastActivityMs());
     deadline = computeEffectiveDeadline({
       startedAtMs,
       currentDeadlineMs: deadline,
@@ -344,12 +355,12 @@ export async function waitForTaskResultFile(tasksDir, taskId, timeoutMs, pollInt
 
 /**
  * 创建可独立测试的 MCP 请求处理器实例。
- * @param {{ projectRoot?: string, configPath?: string, concurrencyGuard?: ConcurrencyGuard }} [options]
+ * @param {{ projectRoot?: string, configPath?: string, concurrencyGuard?: ConcurrencyGuard, useBridgeHttp?: boolean }} [options]
  */
 export function createMcpServerCore(options = {}) {
   const projectRoot = options.projectRoot || PROJECT_ROOT;
   const configPath = options.configPath;
-  const guard = options.concurrencyGuard || new ConcurrencyGuard(1);
+  const legacyGuard = options.concurrencyGuard || null;
   const dispatchDriver = typeof options.dispatchDriver === 'function' ? options.dispatchDriver : dispatchViaEgoBrowser;
   const minWaitTimeoutMs = Number.isFinite(options.minWaitTimeoutMs) && options.minWaitTimeoutMs > 0
     ? options.minWaitTimeoutMs
@@ -357,6 +368,15 @@ export function createMcpServerCore(options = {}) {
   const pollIntervalMs = Number.isFinite(options.pollIntervalMs) && options.pollIntervalMs > 0
     ? options.pollIntervalMs
     : 1500;
+
+  function buildSchedulerClient() {
+    const { paths } = loadOrInitConfig({ projectRoot, configPath });
+    return createSchedulerClient({
+      getConfig: () => loadOrInitConfig({ projectRoot, configPath }).config,
+      paths,
+      useBridgeHttp: options.useBridgeHttp !== false,
+    });
+  }
 
   async function handleDoctor(args = {}) {
     const { config, paths } = loadOrInitConfig({ projectRoot, configPath });
@@ -373,6 +393,8 @@ export function createMcpServerCore(options = {}) {
       exists: fs.existsSync(root),
     }));
     const egoBrowser = detectEgoBrowser();
+    const schedulerClient = buildSchedulerClient();
+    const schedStatus = await schedulerClient.getStatus();
 
     const warnings = [];
     if (!localBridge.reachable) warnings.push('本地 Bridge 未运行，可使用 gemini_ultra_bridge_control(action="start") 启动。');
@@ -396,8 +418,8 @@ export function createMcpServerCore(options = {}) {
       allowedRoots: rootsStatus,
       egoBrowser,
       concurrency: {
-        maxConcurrency: guard.maxConcurrency,
-        activeTasks: guard.listActive(),
+        ...schedStatus,
+        maxConcurrency: schedStatus.effectiveLimit,
       },
       warnings,
     });
@@ -429,36 +451,72 @@ export function createMcpServerCore(options = {}) {
         return mcpTextResult({ started: false, alreadyRunning: true, health: existing });
       }
 
-      fs.mkdirSync(paths.localDir, { recursive: true });
-      const logFd = fs.openSync(paths.bridgeLogPath, 'a');
-      const child = spawn(process.execPath, [BRIDGE_ENTRY], {
-        cwd: projectRoot,
-        detached: true,
-        windowsHide: true,
-        stdio: ['ignore', logFd, logFd],
-        env: {
-          ...process.env,
-          GEMINI_ULTRA_LOCAL_DIR: paths.localDir,
-          GEMINI_ULTRA_CONFIG_PATH: paths.configPath,
+      return await withFileLock(
+        paths.bridgeStartLockPath,
+        async () => {
+          const secondProbe = await probeLocalBridge(config.host, config.port, 1000);
+          if (secondProbe.reachable) {
+            return mcpTextResult({ started: false, alreadyRunning: true, health: secondProbe });
+          }
+
+          if (fs.existsSync(paths.pidPath)) {
+            try {
+              const pidData = JSON.parse(fs.readFileSync(paths.pidPath, 'utf8'));
+              const existingPid = Number(pidData?.pid);
+              if (isPidAlive(existingPid) && existingPid !== process.pid) {
+                const waitDeadline = Date.now() + 3000;
+                while (Date.now() < waitDeadline) {
+                  const p = await probeLocalBridge(config.host, config.port, 600);
+                  if (p.reachable) {
+                    return mcpTextResult({ started: false, alreadyRunning: true, pid: existingPid, health: p });
+                  }
+                  await new Promise((r) => setTimeout(r, 150));
+                }
+              } else {
+                fs.unlinkSync(paths.pidPath);
+              }
+            } catch {
+              try {
+                fs.unlinkSync(paths.pidPath);
+              } catch {
+                // 忽略陈旧 pid 清理失败
+              }
+            }
+          }
+
+          fs.mkdirSync(paths.localDir, { recursive: true });
+          const logFd = fs.openSync(paths.bridgeLogPath, 'a');
+          const child = spawn(process.execPath, [BRIDGE_ENTRY], {
+            cwd: projectRoot,
+            detached: true,
+            windowsHide: true,
+            stdio: ['ignore', logFd, logFd],
+            env: {
+              ...process.env,
+              GEMINI_ULTRA_LOCAL_DIR: paths.localDir,
+              GEMINI_ULTRA_CONFIG_PATH: paths.configPath,
+            },
+          });
+          child.unref();
+          fs.closeSync(logFd);
+
+          const deadline = Date.now() + 5000;
+          while (Date.now() < deadline) {
+            const probe = await probeLocalBridge(config.host, config.port, 800);
+            if (probe.reachable) {
+              return mcpTextResult({ started: true, pid: child.pid, health: probe });
+            }
+            await new Promise((r) => setTimeout(r, 200));
+          }
+
+          return mcpTextResult({
+            started: false,
+            pid: child.pid,
+            error: `Bridge 在 5 秒内未响应 /health，请检查日志 ${paths.bridgeLogPath}`,
+          }, true);
         },
-      });
-      child.unref();
-      fs.closeSync(logFd);
-
-      const deadline = Date.now() + 5000;
-      while (Date.now() < deadline) {
-        const probe = await probeLocalBridge(config.host, config.port, 800);
-        if (probe.reachable) {
-          return mcpTextResult({ started: true, pid: child.pid, health: probe });
-        }
-        await new Promise((r) => setTimeout(r, 200));
-      }
-
-      return mcpTextResult({
-        started: false,
-        pid: child.pid,
-        error: `Bridge 在 5 秒内未响应 /health，请检查日志 ${paths.bridgeLogPath}`,
-      }, true);
+        { timeoutMs: 15_000, staleMs: 15_000 },
+      );
     }
 
     if (action === 'stop') {
@@ -501,15 +559,37 @@ export function createMcpServerCore(options = {}) {
       });
     }
 
-    if (action === 'configure_roots') {
+    if (action === 'configure_roots' || action === 'add_roots' || action === 'remove_roots') {
       const nextRoots = Array.isArray(args?.allowedRoots) ? args.allowedRoots : undefined;
-      if (nextRoots) {
+      if (nextRoots && action !== 'remove_roots') {
         for (const root of nextRoots) {
           if (!fs.existsSync(path.resolve(root))) {
             return mcpTextResult({ error: `目录不存在: ${root}` }, true);
           }
         }
       }
+
+      if (action === 'add_roots' || action === 'remove_roots' || args?.merge === true) {
+        const atomicAction = action === 'remove_roots' ? 'remove' : 'add';
+        const updated = updateAllowedRootsAtomic(
+          {
+            action: atomicAction,
+            roots: nextRoots || [],
+            ...(typeof args?.tunnelUrl === 'string' ? { tunnelUrl: args.tunnelUrl } : {}),
+            ...(typeof args?.bridgeDisplayName === 'string' ? { bridgeDisplayName: args.bridgeDisplayName } : {}),
+          },
+          { projectRoot, configPath },
+        );
+        return mcpTextResult({
+          updated: true,
+          action,
+          configPath: paths.configPath,
+          allowedRoots: updated.allowedRoots,
+          tunnelUrl: updated.tunnelUrl,
+          bridgeDisplayName: updated.bridgeDisplayName,
+        });
+      }
+
       const patch = {};
       if (nextRoots) patch.allowedRoots = nextRoots;
       if (typeof args?.tunnelUrl === 'string') patch.tunnelUrl = args.tunnelUrl;
@@ -518,6 +598,7 @@ export function createMcpServerCore(options = {}) {
       const updated = saveConfigPatch(patch, { projectRoot, configPath });
       return mcpTextResult({
         updated: true,
+        action,
         configPath: paths.configPath,
         allowedRoots: updated.allowedRoots,
         tunnelUrl: updated.tunnelUrl,
@@ -544,8 +625,9 @@ export function createMcpServerCore(options = {}) {
       Math.max(Number(args?.waitTimeoutMs) || DEFAULT_WAIT_TIMEOUT_MS, minWaitTimeoutMs),
       MAX_WAIT_TIMEOUT_MS,
     );
+    const schedulerClient = buildSchedulerClient();
     const waitOptions = {
-      auditLogPath: paths.auditLogPath,
+      getLastActivityMs: () => schedulerClient.getTaskLastActivityMs(record.taskId),
       activityExtendMs: Number.isFinite(options.activityExtendMs)
         ? options.activityExtendMs
         : DEFAULT_ACTIVITY_EXTEND_MS,
@@ -554,26 +636,63 @@ export function createMcpServerCore(options = {}) {
         : Math.max(waitTimeoutMs, DEFAULT_MAX_TOTAL_TIMEOUT_MS),
     };
 
-    // 创建任务记录（queued）并申请并发锁
+    // 创建任务记录（queued）并申请并发槽位（超限自动进入跨进程 FIFO 队列等待）
     let record = createTaskRecord({
       allowedRoot,
       mode,
       goal,
       bridgeDisplayName: config.bridgeDisplayName,
     });
+    saveTaskMeta(paths.tasksDir, record);
 
-    try {
-      guard.acquire(record.taskId);
-    } catch (err) {
+    if (legacyGuard) {
+      try {
+        legacyGuard.acquire(record.taskId);
+      } catch (err) {
+        return mcpTextResult({
+          dispatched: false,
+          error: err.message,
+          code: err.code,
+          activeTasks: legacyGuard.listActive(),
+        }, true);
+      }
+    }
+
+    const acquired = await schedulerClient.waitAndAcquire({
+      taskId: record.taskId,
+      ownerPid: process.pid,
+      allowedRoot,
+      mode,
+      leaseTtlMs: config.leaseTtlMs,
+      queueTimeoutMs: options.queueTimeoutMs ?? config.queueTimeoutMs,
+      pollIntervalMs: options.queuePollIntervalMs ?? 150,
+    });
+
+    if (!acquired.acquired) {
+      if (legacyGuard) legacyGuard.release(record.taskId);
+      try {
+        record = transitionTaskState(record, TASK_STATES.FAILED, acquired.code || 'queue_timeout');
+        saveTaskMeta(paths.tasksDir, record);
+      } catch {
+        // 忽略状态收尾异常
+      }
       return mcpTextResult({
         dispatched: false,
-        error: err.message,
-        code: err.code,
-        activeTasks: guard.listActive(),
+        taskId: record.taskId,
+        error: acquired.error || '并发队列等待超时',
+        code: acquired.code || 'QUEUE_TIMEOUT',
+        concurrency: acquired.status || null,
       }, true);
     }
 
-    const releaseGuard = () => guard.release(record.taskId);
+    const releaseAll = async (finalStatus, reason) => {
+      if (legacyGuard) legacyGuard.release(record.taskId);
+      try {
+        await schedulerClient.release(record.taskId, { status: finalStatus, reason });
+      } catch {
+        // 忽略调度器释放异常
+      }
+    };
 
     try {
       const prompt = buildDispatchPrompt({
@@ -589,10 +708,24 @@ export function createMcpServerCore(options = {}) {
       record = transitionTaskState(record, TASK_STATES.DISPATCHED, 'prompt_built');
       saveTaskMeta(paths.tasksDir, record);
 
+      let taskUpdatedInLock = false;
+      const syncTabBinding = async (res) => {
+        if (dryRun || taskUpdatedInLock || !res?.ok) return;
+        taskUpdatedInLock = true;
+        await schedulerClient.updateTask(record.taskId, {
+          status: TASK_STATES.RUNNING,
+          ...(typeof res.targetId === 'string' && res.targetId ? { tabTargetId: res.targetId } : {}),
+          ...(typeof res.tabLabel === 'string' && res.tabLabel ? { tabLabel: res.tabLabel } : {}),
+        });
+      };
+
       const driverRes = await dispatchDriver({
         taskId: record.taskId,
         prompt,
         egoScriptsDir: paths.egoScriptsDir,
+        egoDeliveryLockPath: paths.egoDeliveryLockPath,
+        getActiveTabTargetIds: () => schedulerClient.listActiveTabTargetIds(record.taskId),
+        onDispatched: syncTabBinding,
         dryRun,
       });
 
@@ -602,7 +735,7 @@ export function createMcpServerCore(options = {}) {
           : TASK_STATES.FAILED;
         record = transitionTaskState(record, nextState, driverRes.reason || driverRes.message);
         saveTaskMeta(paths.tasksDir, record);
-        releaseGuard();
+        await releaseAll(nextState, driverRes.reason || driverRes.message);
 
         return mcpTextResult({
           dispatched: false,
@@ -614,27 +747,34 @@ export function createMcpServerCore(options = {}) {
         }, nextState === TASK_STATES.FAILED);
       }
 
+      if (!dryRun && !taskUpdatedInLock) {
+        await syncTabBinding(driverRes);
+      }
+
       record = transitionTaskState(record, TASK_STATES.RUNNING, 'submitted_to_gemini_web');
       saveTaskMeta(paths.tasksDir, record);
 
       if (isAsync || dryRun) {
         if (dryRun) {
-          releaseGuard();
+          await releaseAll(TASK_STATES.COMPLETED, 'dry_run');
         } else {
-          // 后台监听结果落盘；若超时则先将 .meta.json 推进到终态 failed 再释放并发锁
+          // 后台监听结果落盘；若超时则先将 .meta.json 推进到终态 failed 再释放并发槽位
           void waitForTaskResultFile(paths.tasksDir, record.taskId, waitTimeoutMs, pollIntervalMs, waitOptions)
-            .then((res) => {
+            .then(async (res) => {
               const latest = readTaskBundle(paths.tasksDir, record.taskId).meta || record;
               if (TERMINAL_STATES.has(latest.status)) {
+                await releaseAll(latest.status, latest.lastReason || 'already_terminal');
                 return;
               }
               if (res && TERMINAL_STATES.has(res.status)) {
                 saveTaskMeta(paths.tasksDir, transitionTaskState(latest, res.status, 'bridge_reported'));
+                await releaseAll(res.status, 'bridge_reported');
               } else {
                 saveTaskMeta(paths.tasksDir, transitionTaskState(latest, TASK_STATES.FAILED, 'async_wait_timeout'));
+                await releaseAll(TASK_STATES.FAILED, 'async_wait_timeout');
               }
             })
-            .catch(() => {
+            .catch(async () => {
               try {
                 const latest = readTaskBundle(paths.tasksDir, record.taskId).meta || record;
                 if (!TERMINAL_STATES.has(latest.status)) {
@@ -643,9 +783,7 @@ export function createMcpServerCore(options = {}) {
               } catch {
                 // 忽略兜底状态落盘异常
               }
-            })
-            .finally(() => {
-              releaseGuard();
+              await releaseAll(TASK_STATES.FAILED, 'async_wait_error');
             });
         }
 
@@ -653,8 +791,11 @@ export function createMcpServerCore(options = {}) {
           dispatched: true,
           async: isAsync,
           dryRun,
+          waitedInQueue: Boolean(acquired.waitedInQueue),
           taskId: record.taskId,
           status: record.status,
+          tabTargetId: driverRes.targetId || null,
+          tabLabel: driverRes.tabLabel || null,
           resultFile: path.join(paths.tasksDir, `${record.taskId}.json`),
           promptPreview: prompt,
         });
@@ -665,7 +806,7 @@ export function createMcpServerCore(options = {}) {
       if (!result) {
         record = transitionTaskState(record, TASK_STATES.FAILED, 'wait_timeout');
         saveTaskMeta(paths.tasksDir, record);
-        releaseGuard();
+        await releaseAll(TASK_STATES.FAILED, 'wait_timeout');
         return mcpTextResult({
           dispatched: true,
           taskId: record.taskId,
@@ -677,10 +818,11 @@ export function createMcpServerCore(options = {}) {
       const terminalStatus = TERMINAL_STATES.has(result.status) ? result.status : TASK_STATES.COMPLETED;
       record = transitionTaskState(record, terminalStatus, 'bridge_reported');
       saveTaskMeta(paths.tasksDir, record);
-      releaseGuard();
+      await releaseAll(terminalStatus, 'bridge_reported');
 
       return mcpTextResult({
         dispatched: true,
+        waitedInQueue: Boolean(acquired.waitedInQueue),
         taskId: record.taskId,
         status: record.status,
         result,
@@ -694,7 +836,7 @@ export function createMcpServerCore(options = {}) {
       } catch {
         // 忽略状态收尾异常
       }
-      releaseGuard();
+      await releaseAll(TASK_STATES.FAILED, err.message);
       return mcpTextResult({ error: err.message, taskId: record.taskId }, true);
     }
   }
@@ -745,8 +887,15 @@ export function createMcpServerCore(options = {}) {
       .sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)))
       .slice(0, 20);
 
+    const schedulerClient = buildSchedulerClient();
+    const schedStatus = await schedulerClient.getStatus();
+    const activeIds = legacyGuard
+      ? legacyGuard.listActive()
+      : (schedStatus.activeTasks || []).map((t) => t.taskId);
+
     return mcpTextResult({
-      activeConcurrency: guard.listActive(),
+      activeConcurrency: activeIds,
+      concurrency: schedStatus,
       tasks,
       recentAudit,
     });

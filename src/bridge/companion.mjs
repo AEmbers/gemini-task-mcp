@@ -88,6 +88,7 @@ function toPublicInterjection(item) {
     id: item.id,
     mode: item.mode,
     text: item.text,
+    ...(item.taskId ? { taskId: item.taskId } : {}),
     createdAt: item.createdAt,
     expiresAt: item.expiresAt,
     ...(item.deliveredAt ? { deliveredAt: item.deliveredAt } : {}),
@@ -99,6 +100,7 @@ function toPublicApproval(item) {
     id: item.id,
     toolName: item.toolName,
     category: item.category,
+    ...(item.taskId ? { taskId: item.taskId } : {}),
     argsSummary: item.argsSummary,
     status: item.status,
     decision: item.decision,
@@ -314,11 +316,15 @@ export function createCompanionManager(options = {}) {
     const id = `apr_${crypto.randomUUID().slice(0, 12)}`;
     const createdMs = now();
     const expiresMs = createdMs + approvalTimeoutMs;
+    const taskId = typeof argsSummary?.taskId === 'string' && argsSummary.taskId.trim()
+      ? argsSummary.taskId.trim()
+      : null;
 
     const publicRecord = {
       id,
       toolName,
       category,
+      taskId,
       argsSummary,
       status: 'pending',
       decision: null,
@@ -439,8 +445,8 @@ export function createCompanionManager(options = {}) {
   }
 
   /**
-   * 入队一条中途插话。
-   * @param {{ mode?: 'supplement' | 'interrupt', text: string }} payload
+   * 入队一条中途插话（支持按 taskId 定向投递，未传 taskId 则向全局任务广播）。
+   * @param {{ mode?: 'supplement' | 'interrupt', text: string, taskId?: string | null }} payload
    */
   function addInterjection(payload = {}) {
     const mode = payload?.mode || 'supplement';
@@ -453,6 +459,9 @@ export function createCompanionManager(options = {}) {
       throw createHttpError(400, 'EMPTY_INTERJECTION_TEXT', '插话内容不能为空');
     }
 
+    const rawTaskId = typeof payload?.taskId === 'string' ? payload.taskId.trim() : '';
+    const taskId = rawTaskId || null;
+
     pruneExpiredInterjections();
 
     const ts = now();
@@ -461,6 +470,7 @@ export function createCompanionManager(options = {}) {
       id: `inj_${crypto.randomUUID().slice(0, 12)}`,
       mode,
       text,
+      taskId,
       createdAt: new Date(ts).toISOString(),
       createdAtMs: ts,
       expiresAt: new Date(expiresAtMs).toISOString(),
@@ -490,24 +500,44 @@ export function createCompanionManager(options = {}) {
   }
 
   /**
-   * 消费当前全部未过期的待送达插话（自动清理过期项，并保留最近 50 条已送达历史）。
+   * 消费当前未过期的待送达插话：
+   * - 若指定 `taskId`，仅消费 `item.taskId === taskId` 或全局广播（`!item.taskId`）的插话，绝不误抢其他任务的定向插话；
+   * - 若未指定 `taskId`，仅消费全局广播（`!item.taskId`）插话。
+   * @param {string | null} [taskId=null]
    */
-  function consumePendingInterjections() {
+  function consumePendingInterjections(taskId = null) {
     pruneExpiredInterjections();
     if (pendingInterjections.length === 0) {
       return [];
     }
 
+    const targetTaskId = typeof taskId === 'string' && taskId.trim() ? taskId.trim() : null;
+    const matched = [];
+    const remaining = [];
+    for (const item of pendingInterjections) {
+      const isMatch = !item.taskId || (targetTaskId !== null && item.taskId === targetTaskId);
+      if (isMatch) {
+        matched.push(item);
+      } else {
+        remaining.push(item);
+      }
+    }
+
+    if (matched.length === 0) {
+      return [];
+    }
+
     const deliveredAt = new Date(now()).toISOString();
-    const batch = pendingInterjections.map((item) => ({
+    const batch = matched.map((item) => ({
       ...toPublicInterjection(item),
       deliveredAt,
     }));
 
-    pendingInterjections = [];
+    pendingInterjections = remaining;
     deliveredInterjections = [...deliveredInterjections, ...batch].slice(-MAX_DELIVERED_INTERJECTIONS);
 
     emit('interjection_consumed', {
+      taskId: targetTaskId,
       count: batch.length,
       items: batch,
     });
@@ -529,11 +559,15 @@ export function createCompanionManager(options = {}) {
    * }} activity
    */
   function recordActivity(activity) {
+    const taskId = typeof activity.argsSummary?.taskId === 'string' && activity.argsSummary.taskId.trim()
+      ? activity.argsSummary.taskId.trim()
+      : null;
     const entry = {
       id: `act_${crypto.randomUUID().slice(0, 12)}`,
       timestamp: new Date(now()).toISOString(),
       toolName: activity.toolName || 'unknown',
       category: classifyTool(activity.toolName) || 'unknown',
+      ...(taskId ? { taskId } : {}),
       argsSummary: activity.argsSummary || {},
       durationMs: Number(activity.durationMs) || 0,
       status: activity.status || 'ok',

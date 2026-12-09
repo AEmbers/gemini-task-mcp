@@ -772,9 +772,14 @@ export function renderCompanionHtml() {
           <span>中途插话</span>
           <span id="injModeHint" class="pill mode-pill supplement">普通补充</span>
         </div>
-        <div class="seg-group" role="group" aria-label="插话模式">
-          <button type="button" id="modeSupplement" class="seg-btn active">普通补充</button>
-          <button type="button" id="modeInterrupt" class="seg-btn">转向打断</button>
+        <div style="display:flex;align-items:center;gap:6px;">
+          <select id="injTargetTask" class="input" style="padding:3px 6px;font-size:11px;max-width:140px;" title="定向投递到指定 taskId">
+            <option value="">全部任务 (广播)</option>
+          </select>
+          <div class="seg-group" role="group" aria-label="插话模式">
+            <button type="button" id="modeSupplement" class="seg-btn active">普通补充</button>
+            <button type="button" id="modeInterrupt" class="seg-btn">转向打断</button>
+          </div>
         </div>
       </div>
 
@@ -812,6 +817,16 @@ export function renderCompanionHtml() {
             mcpEndpoint: '',
           },
           policies: { read: 'auto', write: 'auto', exec: 'auto' },
+          scheduler: {
+            baseMaxConcurrency: 5,
+            maxDynamicConcurrency: 9,
+            effectiveLimit: 9,
+            activeCount: 0,
+            queueLength: 0,
+            inCooldown: false,
+            activeTasks: [],
+            queuedTasks: [],
+          },
           sessionApprovedCategories: [],
           pendingApprovals: [],
           approvalHistory: [],
@@ -836,6 +851,7 @@ export function renderCompanionHtml() {
         pendingBadge: document.getElementById('pendingBadge'),
         mainContent: document.getElementById('mainContent'),
         injModeHint: document.getElementById('injModeHint'),
+        injTargetTask: document.getElementById('injTargetTask'),
         modeSupplement: document.getElementById('modeSupplement'),
         modeInterrupt: document.getElementById('modeInterrupt'),
         pendingInterjectionsBox: document.getElementById('pendingInterjectionsBox'),
@@ -935,7 +951,14 @@ export function renderCompanionHtml() {
         const offline = state.bridgeOffline;
         const busy = state.bridgeBusy;
         el.statusDot.className = 'status-dot ' + (busy ? 'busy' : offline ? 'offline' : 'online');
-        el.statusText.textContent = busy ? '处理中' : offline ? '已离线' : '在线';
+        const sched = state.snapshot.scheduler || {};
+        const activeCount = Number(sched.activeCount) || 0;
+        const effLimit = Number(sched.effectiveLimit) || 5;
+        const qLen = Number(sched.queueLength) || 0;
+        const slotSummary = activeCount > 0 || qLen > 0
+          ? (' · 槽 ' + activeCount + '/' + effLimit + (qLen > 0 ? (' 队' + qLen) : ''))
+          : '';
+        el.statusText.textContent = (busy ? '处理中' : offline ? '已离线' : '在线') + slotSummary;
 
         el.btnStart.disabled = busy || !offline;
         el.btnRestart.disabled = busy;
@@ -996,7 +1019,9 @@ export function renderCompanionHtml() {
           html += '<div class="card ' + (isPending ? 'pending' : '') + '">'
             + '<div class="card-top">'
             + '<div class="card-title"><span>' + escapeHtml(item.toolName) + '</span>'
-            + '<span class="pill ' + escapeHtml(item.category) + '">' + escapeHtml(categoryLabel(item.category)) + '</span></div>'
+            + '<span class="pill ' + escapeHtml(item.category) + '">' + escapeHtml(categoryLabel(item.category)) + '</span>'
+            + (item.taskId ? '<span class="pill">' + escapeHtml(item.taskId) + '</span>' : '')
+            + '</div>'
             + '<span class="pill ' + escapeHtml(item.status) + '">' + escapeHtml(statusLabel(item.status)) + '</span>'
             + '</div>'
             + '<div class="mono-box">' + escapeHtml(JSON.stringify(item.argsSummary || {}, null, 2)) + '</div>'
@@ -1074,8 +1099,44 @@ export function renderCompanionHtml() {
 
       function renderOverviewTab() {
         const b = state.snapshot.bridge || {};
+        const sched = state.snapshot.scheduler || {};
+        const activeTasks = Array.isArray(sched.activeTasks) ? sched.activeTasks : [];
+        const queuedTasks = Array.isArray(sched.queuedTasks) ? sched.queuedTasks : [];
         const roots = Array.isArray(b.allowedRoots) ? b.allowedRoots : [];
+
         let html = '<div class="card">'
+          + '<div class="card-top"><span class="card-title">跨进程弹性并发调度</span>'
+          + '<span class="pill ' + (sched.inCooldown ? 'denied' : 'ok') + '">'
+          + (sched.inCooldown ? '风控退避冷却中' : ('上限 ' + escapeHtml(sched.effectiveLimit ?? 9) + ' (基' + escapeHtml(sched.baseMaxConcurrency ?? 5) + '/动' + escapeHtml(sched.maxDynamicConcurrency ?? 9) + ')'))
+          + '</span></div>'
+          + '<div class="kv-list">'
+          + '<div class="kv-item"><span class="kv-k">活跃任务槽</span><span class="kv-v">' + escapeHtml(activeTasks.length) + ' / ' + escapeHtml(sched.effectiveLimit ?? 9) + '</span></div>'
+          + '<div class="kv-item"><span class="kv-k">FIFO 排队数</span><span class="kv-v">' + escapeHtml(queuedTasks.length) + '</span></div>'
+          + '</div>';
+
+        if (activeTasks.length > 0) {
+          html += '<div class="root-list">';
+          for (const t of activeTasks) {
+            html += '<div class="root-item">'
+              + '<span>' + escapeHtml(t.taskId) + ' [' + escapeHtml(t.mode || 'read_only') + ']' + (t.tabLabel ? (' · ' + escapeHtml(t.tabLabel)) : '') + '</span>'
+              + '<span class="pill ok">' + escapeHtml(t.status || 'running') + '</span>'
+              + '</div>';
+          }
+          html += '</div>';
+        }
+        if (queuedTasks.length > 0) {
+          html += '<div class="root-list">';
+          for (const q of queuedTasks) {
+            html += '<div class="root-item">'
+              + '<span>#' + escapeHtml(q.position) + ' ' + escapeHtml(q.taskId) + '</span>'
+              + '<span class="pill pending">排队中</span>'
+              + '</div>';
+          }
+          html += '</div>';
+        }
+        html += '</div>';
+
+        html += '<div class="card">'
           + '<div class="card-top"><span class="card-title">Bridge 服务概览</span><span class="pill ' + (state.bridgeOffline ? 'error' : 'ok') + '">' + (state.bridgeOffline ? '离线' : '运行中') + '</span></div>'
           + '<div class="kv-list">'
           + '<div class="kv-item"><span class="kv-k">监听地址</span><span class="kv-v">http://' + escapeHtml(b.host || '127.0.0.1') + ':' + escapeHtml(b.port || 37820) + '</span></div>'
@@ -1115,7 +1176,9 @@ export function renderCompanionHtml() {
           html += '<div class="card">'
             + '<div class="card-top">'
             + '<div class="card-title"><span>' + escapeHtml(act.toolName) + '</span>'
-            + '<span class="pill ' + escapeHtml(act.category) + '">' + escapeHtml(categoryLabel(act.category)) + '</span></div>'
+            + '<span class="pill ' + escapeHtml(act.category) + '">' + escapeHtml(categoryLabel(act.category)) + '</span>'
+            + (act.taskId ? '<span class="pill">' + escapeHtml(act.taskId) + '</span>' : '')
+            + '</div>'
             + '<span class="pill ' + escapeHtml(act.status) + '">' + escapeHtml(statusLabel(act.status)) + '</span>'
             + '</div>'
             + (summary ? ('<div class="mono-box">' + escapeHtml(summary) + '</div>') : '')
@@ -1140,7 +1203,23 @@ export function renderCompanionHtml() {
         }
       }
 
+      function renderTargetTaskOptions() {
+        const prev = el.injTargetTask.value;
+        const activeTasks = Array.isArray(state.snapshot.scheduler?.activeTasks)
+          ? state.snapshot.scheduler.activeTasks
+          : [];
+        let optsHtml = '<option value="">全部任务 (广播)</option>';
+        for (const t of activeTasks) {
+          optsHtml += '<option value="' + escapeHtml(t.taskId) + '">' + escapeHtml(t.taskId) + '</option>';
+        }
+        el.injTargetTask.innerHTML = optsHtml;
+        if (prev && activeTasks.some((t) => t.taskId === prev)) {
+          el.injTargetTask.value = prev;
+        }
+      }
+
       function renderPendingInterjections() {
+        renderTargetTaskOptions();
         const list = state.snapshot.pendingInterjections || [];
         if (list.length === 0) {
           el.pendingInterjectionsBox.innerHTML = '';
@@ -1151,6 +1230,7 @@ export function renderCompanionHtml() {
           const isInt = item.mode === 'interrupt';
           html += '<div class="inj-item ' + (isInt ? 'interrupt' : '') + '">'
             + '<span class="pill ' + (isInt ? 'denied' : 'read') + '">' + (isInt ? '打断' : '补充') + '</span>'
+            + (item.taskId ? ('<span class="pill">' + escapeHtml(item.taskId) + '</span>') : '')
             + '<span class="inj-text" title="' + escapeHtml(item.text) + '">' + escapeHtml(item.text) + '</span>'
             + '<button type="button" class="btn" style="padding:2px 7px;font-size:11px;" data-withdraw-inj="' + escapeHtml(item.id) + '">撤回</button>'
             + '</div>';
@@ -1187,6 +1267,7 @@ export function renderCompanionHtml() {
           state.bridgeOffline = Boolean(data.offline);
           state.snapshot = {
             bridge: data.bridge || state.snapshot.bridge,
+            scheduler: data.scheduler || state.snapshot.scheduler,
             policies: data.policies || state.snapshot.policies,
             sessionApprovedCategories: data.sessionApprovedCategories || [],
             pendingApprovals: data.pendingApprovals || [],
@@ -1359,10 +1440,15 @@ export function renderCompanionHtml() {
       async function sendInterjection() {
         const text = el.injTextarea.value.trim();
         if (!text) return;
+        const targetTaskId = el.injTargetTask.value.trim();
         try {
           await apiJson('/api/companion/interject', {
             method: 'POST',
-            body: JSON.stringify({ mode: state.injMode, text }),
+            body: JSON.stringify({
+              mode: state.injMode,
+              text,
+              ...(targetTaskId ? { taskId: targetTaskId } : {}),
+            }),
           });
           el.injTextarea.value = '';
           showToast(state.injMode === 'interrupt' ? '已入队转向打断指令' : '已入队补充说明', 'ok');
@@ -1398,6 +1484,7 @@ export function renderCompanionHtml() {
             state.bridgeOffline = false;
             state.snapshot = {
               bridge: data.bridge || state.snapshot.bridge,
+              scheduler: data.scheduler || state.snapshot.scheduler,
               policies: data.policies || state.snapshot.policies,
               sessionApprovedCategories: data.sessionApprovedCategories || [],
               pendingApprovals: data.pendingApprovals || [],
@@ -1426,6 +1513,7 @@ export function renderCompanionHtml() {
           'policies_updated',
           'activity_added',
           'roots_updated',
+          'scheduler_updated',
         ];
         for (const name of refreshEvents) {
           evtSource.addEventListener(name, () => {

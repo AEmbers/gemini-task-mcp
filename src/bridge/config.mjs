@@ -2,6 +2,8 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { sleepSync, withFileLockSync } from './lock.mjs';
+import { normalizePathForCompare } from './security.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -34,6 +36,9 @@ export function normalizeToolPolicies(rawPolicies) {
   };
 }
 
+/** 并发调度硬上限（全局硬封顶 9） */
+export const HARD_MAX_CONCURRENCY = 9;
+
 /** 默认 Bridge 配置常量 */
 export const DEFAULT_BRIDGE_CONFIG = Object.freeze({
   host: '127.0.0.1',
@@ -44,7 +49,18 @@ export const DEFAULT_BRIDGE_CONFIG = Object.freeze({
   extraBlockedPatterns: [],
   oauthClients: [],
   toolPolicies: DEFAULT_TOOL_POLICIES,
+  maxConcurrency: 5,
+  maxDynamicConcurrency: 9,
+  queueTimeoutMs: 600_000,
+  cooldownDurationMs: 180_000,
+  leaseTtlMs: 1_900_000,
 });
+
+function clampInt(raw, fallback, min, max) {
+  const num = Number(raw);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.min(max, Math.max(min, Math.floor(num)));
+}
 
 /**
  * 规范化配置中的静态预设 OAuth 客户端列表（仅保留含有效 client_id 的条目）。
@@ -106,6 +122,11 @@ export function resolveLocalPaths(projectRoot = DEFAULT_PROJECT_ROOT) {
     pidPath: path.join(localDir, 'bridge.pid'),
     bridgeLogPath: path.join(localDir, 'bridge.log'),
     egoScriptsDir: path.join(localDir, 'ego-scripts'),
+    configLockPath: `${configPath}.lock`,
+    schedulerStatePath: path.join(localDir, 'scheduler-state.json'),
+    schedulerLockPath: path.join(localDir, 'scheduler.lock'),
+    bridgeStartLockPath: path.join(localDir, 'bridge-start.lock'),
+    egoDeliveryLockPath: path.join(localDir, 'ego-delivery.lock'),
   };
 }
 
@@ -182,7 +203,23 @@ export function writeJsonAtomic(filePath, data) {
       throw err;
     }
   }
-  fs.renameSync(tempPath, filePath);
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    try {
+      fs.renameSync(tempPath, filePath);
+      return;
+    } catch (err) {
+      if ((err?.code === 'EPERM' || err?.code === 'EBUSY') && attempt < 3) {
+        sleepSync(5 * (attempt + 1));
+        continue;
+      }
+      try {
+        fs.unlinkSync(tempPath);
+      } catch {
+        // 忽略临时文件清理异常
+      }
+      throw err;
+    }
+  }
 }
 
 function normalizeDiskConfig(diskConfig) {
@@ -193,6 +230,19 @@ function normalizeDiskConfig(diskConfig) {
     needsPersist = true;
   }
 
+  const maxConcurrency = clampInt(
+    diskConfig.maxConcurrency,
+    DEFAULT_BRIDGE_CONFIG.maxConcurrency,
+    1,
+    HARD_MAX_CONCURRENCY,
+  );
+  const maxDynamicConcurrency = clampInt(
+    diskConfig.maxDynamicConcurrency,
+    DEFAULT_BRIDGE_CONFIG.maxDynamicConcurrency,
+    maxConcurrency,
+    HARD_MAX_CONCURRENCY,
+  );
+
   const mergedDisk = {
     host: typeof diskConfig.host === 'string' && diskConfig.host.trim()
       ? diskConfig.host.trim()
@@ -202,7 +252,7 @@ function normalizeDiskConfig(diskConfig) {
       : DEFAULT_BRIDGE_CONFIG.port,
     token,
     allowedRoots: Array.isArray(diskConfig.allowedRoots)
-      ? diskConfig.allowedRoots.filter((r) => typeof r === 'string' && r.trim()).map((r) => path.resolve(r))
+      ? dedupeResolvedRoots(diskConfig.allowedRoots)
       : [...DEFAULT_BRIDGE_CONFIG.allowedRoots],
     tunnelUrl: typeof diskConfig.tunnelUrl === 'string' ? diskConfig.tunnelUrl.trim() : '',
     bridgeDisplayName: typeof diskConfig.bridgeDisplayName === 'string' && diskConfig.bridgeDisplayName.trim()
@@ -213,9 +263,29 @@ function normalizeDiskConfig(diskConfig) {
       : [],
     oauthClients: normalizeOAuthClients(diskConfig.oauthClients),
     toolPolicies: normalizeToolPolicies(diskConfig.toolPolicies),
+    maxConcurrency,
+    maxDynamicConcurrency,
+    queueTimeoutMs: clampInt(diskConfig.queueTimeoutMs, DEFAULT_BRIDGE_CONFIG.queueTimeoutMs, 1000, 3_600_000),
+    cooldownDurationMs: clampInt(diskConfig.cooldownDurationMs, DEFAULT_BRIDGE_CONFIG.cooldownDurationMs, 1000, 3_600_000),
+    leaseTtlMs: clampInt(diskConfig.leaseTtlMs, DEFAULT_BRIDGE_CONFIG.leaseTtlMs, 5000, 7_200_000),
   };
 
   return { mergedDisk, needsPersist };
+}
+
+function dedupeResolvedRoots(roots) {
+  const seen = new Set();
+  const result = [];
+  for (const r of roots) {
+    if (typeof r !== 'string' || !r.trim()) continue;
+    const resolved = path.resolve(r.trim());
+    const key = normalizePathForCompare(resolved);
+    if (!seen.has(key)) {
+      seen.add(key);
+      result.push(resolved);
+    }
+  }
+  return result;
 }
 
 function updateConfigCache(targetConfigPath, mergedDisk) {
@@ -240,6 +310,7 @@ function loadDiskConfigInternal(options = {}) {
   const resolvedPaths = {
     ...paths,
     configPath: targetConfigPath,
+    configLockPath: `${targetConfigPath}.lock`,
   };
 
   let stat = null;
@@ -249,7 +320,7 @@ function loadDiskConfigInternal(options = {}) {
     if (err?.code !== 'ENOENT') throw err;
   }
 
-  if (stat) {
+  if (stat && !options.bypassCache) {
     const cached = configCache.get(targetConfigPath);
     if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
       return {
@@ -298,24 +369,32 @@ function applyEnvOverrides(diskConfig) {
   const envPort = process.env.GEMINI_ULTRA_BRIDGE_PORT
     ? Number.parseInt(process.env.GEMINI_ULTRA_BRIDGE_PORT, 10)
     : undefined;
+  const maxConcurrency = process.env.GEMINI_ULTRA_MAX_CONCURRENCY
+    ? clampInt(process.env.GEMINI_ULTRA_MAX_CONCURRENCY, diskConfig.maxConcurrency, 1, HARD_MAX_CONCURRENCY)
+    : diskConfig.maxConcurrency;
+  const maxDynamicConcurrency = process.env.GEMINI_ULTRA_MAX_DYNAMIC_CONCURRENCY
+    ? clampInt(process.env.GEMINI_ULTRA_MAX_DYNAMIC_CONCURRENCY, diskConfig.maxDynamicConcurrency, maxConcurrency, HARD_MAX_CONCURRENCY)
+    : Math.max(maxConcurrency, diskConfig.maxDynamicConcurrency);
 
   return {
     ...diskConfig,
     host: process.env.GEMINI_ULTRA_BRIDGE_HOST?.trim() || diskConfig.host,
     port: Number.isInteger(envPort) && envPort >= 0 && envPort <= 65535 ? envPort : diskConfig.port,
     token: process.env.GEMINI_ULTRA_BRIDGE_TOKEN?.trim() || diskConfig.token,
-    allowedRoots: envRoots ? envRoots.map((r) => path.resolve(r)) : diskConfig.allowedRoots,
+    allowedRoots: envRoots ? dedupeResolvedRoots(envRoots) : diskConfig.allowedRoots,
     tunnelUrl: process.env.GEMINI_ULTRA_TUNNEL_URL !== undefined
       ? process.env.GEMINI_ULTRA_TUNNEL_URL.trim()
       : diskConfig.tunnelUrl,
     bridgeDisplayName: process.env.GEMINI_ULTRA_BRIDGE_NAME?.trim() || diskConfig.bridgeDisplayName,
+    maxConcurrency,
+    maxDynamicConcurrency,
   };
 }
 
 /**
  * 加载或初始化 `.local/local.config.json`，并应用环境变量覆盖。
  * 注意：绝不将 Token 输出到标准输出或写入受 Git 跟踪的文件。
- * @param {{ projectRoot?: string, configPath?: string }} [options]
+ * @param {{ projectRoot?: string, configPath?: string, bypassCache?: boolean }} [options]
  * @returns {{ config: object, paths: ReturnType<typeof resolveLocalPaths>, created: boolean }}
  */
 export function loadOrInitConfig(options = {}) {
@@ -328,6 +407,30 @@ export function loadOrInitConfig(options = {}) {
 }
 
 /**
+ * 在跨进程文件锁保护下执行纯磁盘配置的原子读-改-写，防止多进程并发修改发生 Lost Update。
+ * @param {(diskConfig: object) => object} mutator
+ * @param {{ projectRoot?: string, configPath?: string }} [options]
+ * @returns {object} 更新后的运行时生效配置
+ */
+export function mutateConfigAtomic(mutator, options = {}) {
+  const basePaths = resolveLocalPaths(options.projectRoot);
+  const targetConfigPath = options.configPath ? path.resolve(options.configPath) : basePaths.configPath;
+  const lockPath = `${targetConfigPath}.lock`;
+
+  return withFileLockSync(lockPath, () => {
+    const { diskConfig, paths } = loadDiskConfigInternal({
+      ...options,
+      bypassCache: true,
+    });
+    const rawNext = mutator(cloneDiskConfig(diskConfig)) || diskConfig;
+    const { mergedDisk } = normalizeDiskConfig(rawNext);
+    writeJsonAtomic(paths.configPath, mergedDisk);
+    updateConfigCache(paths.configPath, mergedDisk);
+    return applyEnvOverrides(cloneDiskConfig(mergedDisk));
+  });
+}
+
+/**
  * 更新并持久化 `.local/local.config.json`（仅基于纯磁盘配置应用 patch，绝不将临时环境变量固化进磁盘）。
  * 返回值为合并当前环境变量覆盖后的运行时生效配置。
  * @param {Partial<typeof DEFAULT_BRIDGE_CONFIG> & { token?: string }} patch
@@ -335,29 +438,85 @@ export function loadOrInitConfig(options = {}) {
  * @returns {object} 更新后的运行时生效配置
  */
 export function saveConfigPatch(patch, options = {}) {
-  const { diskConfig, paths } = loadDiskConfigInternal(options);
-  const nextDisk = {
-    host: typeof patch.host === 'string' && patch.host.trim() ? patch.host.trim() : diskConfig.host,
-    port: Number.isInteger(patch.port) && patch.port >= 0 && patch.port <= 65535 ? patch.port : diskConfig.port,
-    token: typeof patch.token === 'string' && patch.token.trim().length >= 16 ? patch.token.trim() : diskConfig.token,
-    allowedRoots: Array.isArray(patch.allowedRoots)
-      ? Array.from(new Set(patch.allowedRoots.filter((r) => typeof r === 'string' && r.trim()).map((r) => path.resolve(r))))
-      : diskConfig.allowedRoots,
-    tunnelUrl: typeof patch.tunnelUrl === 'string' ? patch.tunnelUrl.trim() : diskConfig.tunnelUrl,
-    bridgeDisplayName: typeof patch.bridgeDisplayName === 'string' && patch.bridgeDisplayName.trim()
-      ? patch.bridgeDisplayName.trim()
-      : diskConfig.bridgeDisplayName,
-    extraBlockedPatterns: Array.isArray(patch.extraBlockedPatterns)
-      ? patch.extraBlockedPatterns.filter((p) => typeof p === 'string' && p.trim())
-      : diskConfig.extraBlockedPatterns,
-    oauthClients: Array.isArray(patch.oauthClients)
-      ? normalizeOAuthClients(patch.oauthClients)
-      : diskConfig.oauthClients,
-    toolPolicies: patch.toolPolicies && typeof patch.toolPolicies === 'object'
-      ? normalizeToolPolicies({ ...diskConfig.toolPolicies, ...patch.toolPolicies })
-      : normalizeToolPolicies(diskConfig.toolPolicies),
-  };
-  writeJsonAtomic(paths.configPath, nextDisk);
-  updateConfigCache(paths.configPath, nextDisk);
-  return applyEnvOverrides(cloneDiskConfig(nextDisk));
+  return mutateConfigAtomic((diskConfig) => {
+    const nextMaxConcurrency = patch.maxConcurrency !== undefined
+      ? clampInt(patch.maxConcurrency, diskConfig.maxConcurrency, 1, HARD_MAX_CONCURRENCY)
+      : diskConfig.maxConcurrency;
+    const nextMaxDynamic = patch.maxDynamicConcurrency !== undefined
+      ? clampInt(patch.maxDynamicConcurrency, diskConfig.maxDynamicConcurrency, nextMaxConcurrency, HARD_MAX_CONCURRENCY)
+      : Math.max(nextMaxConcurrency, diskConfig.maxDynamicConcurrency);
+
+    return {
+      host: typeof patch.host === 'string' && patch.host.trim() ? patch.host.trim() : diskConfig.host,
+      port: Number.isInteger(patch.port) && patch.port >= 0 && patch.port <= 65535 ? patch.port : diskConfig.port,
+      token: typeof patch.token === 'string' && patch.token.trim().length >= 16 ? patch.token.trim() : diskConfig.token,
+      allowedRoots: Array.isArray(patch.allowedRoots)
+        ? dedupeResolvedRoots(patch.allowedRoots)
+        : diskConfig.allowedRoots,
+      tunnelUrl: typeof patch.tunnelUrl === 'string' ? patch.tunnelUrl.trim() : diskConfig.tunnelUrl,
+      bridgeDisplayName: typeof patch.bridgeDisplayName === 'string' && patch.bridgeDisplayName.trim()
+        ? patch.bridgeDisplayName.trim()
+        : diskConfig.bridgeDisplayName,
+      extraBlockedPatterns: Array.isArray(patch.extraBlockedPatterns)
+        ? patch.extraBlockedPatterns.filter((p) => typeof p === 'string' && p.trim())
+        : diskConfig.extraBlockedPatterns,
+      oauthClients: Array.isArray(patch.oauthClients)
+        ? normalizeOAuthClients(patch.oauthClients)
+        : diskConfig.oauthClients,
+      toolPolicies: patch.toolPolicies && typeof patch.toolPolicies === 'object'
+        ? normalizeToolPolicies({ ...diskConfig.toolPolicies, ...patch.toolPolicies })
+        : normalizeToolPolicies(diskConfig.toolPolicies),
+      maxConcurrency: nextMaxConcurrency,
+      maxDynamicConcurrency: nextMaxDynamic,
+      queueTimeoutMs: patch.queueTimeoutMs !== undefined
+        ? clampInt(patch.queueTimeoutMs, diskConfig.queueTimeoutMs, 1000, 3_600_000)
+        : diskConfig.queueTimeoutMs,
+      cooldownDurationMs: patch.cooldownDurationMs !== undefined
+        ? clampInt(patch.cooldownDurationMs, diskConfig.cooldownDurationMs, 1000, 3_600_000)
+        : diskConfig.cooldownDurationMs,
+      leaseTtlMs: patch.leaseTtlMs !== undefined
+        ? clampInt(patch.leaseTtlMs, diskConfig.leaseTtlMs, 5000, 7_200_000)
+        : diskConfig.leaseTtlMs,
+    };
+  }, options);
+}
+
+/**
+ * 原子增量更新白名单目录 `allowedRoots`（支持 add / remove / merge / replace，绝不覆盖其他进程并发追加的白名单）。
+ * @param {{
+ *   action?: 'add' | 'remove' | 'set',
+ *   roots?: string[],
+ *   merge?: boolean,
+ *   tunnelUrl?: string,
+ *   bridgeDisplayName?: string,
+ * }} update
+ * @param {{ projectRoot?: string, configPath?: string }} [options]
+ * @returns {object} 更新后的运行时生效配置
+ */
+export function updateAllowedRootsAtomic(update, options = {}) {
+  const action = update?.action || (update?.merge ? 'add' : 'set');
+  const incomingRoots = Array.isArray(update?.roots)
+    ? update.roots.filter((r) => typeof r === 'string' && r.trim()).map((r) => path.resolve(r.trim()))
+    : [];
+
+  return mutateConfigAtomic((diskConfig) => {
+    let nextRoots = Array.isArray(diskConfig.allowedRoots) ? [...diskConfig.allowedRoots] : [];
+    if (action === 'add') {
+      nextRoots = dedupeResolvedRoots([...nextRoots, ...incomingRoots]);
+    } else if (action === 'remove') {
+      const removeKeys = new Set(incomingRoots.map((r) => normalizePathForCompare(r)));
+      nextRoots = nextRoots.filter((r) => !removeKeys.has(normalizePathForCompare(r)));
+    } else if (update?.roots !== undefined) {
+      nextRoots = dedupeResolvedRoots(incomingRoots);
+    }
+
+    return {
+      ...diskConfig,
+      allowedRoots: nextRoots,
+      ...(typeof update?.tunnelUrl === 'string' ? { tunnelUrl: update.tunnelUrl.trim() } : {}),
+      ...(typeof update?.bridgeDisplayName === 'string' && update.bridgeDisplayName.trim()
+        ? { bridgeDisplayName: update.bridgeDisplayName.trim() }
+        : {}),
+    };
+  }, options);
 }

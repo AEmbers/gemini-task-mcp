@@ -7,14 +7,16 @@ import {
   attachInterjectionsToResult,
   createCompanionManager,
 } from './companion.mjs';
-import { loadOrInitConfig, saveConfigPatch } from './config.mjs';
+import { loadOrInitConfig, saveConfigPatch, updateAllowedRootsAtomic } from './config.mjs';
+import { isPidAlive } from './lock.mjs';
 import {
   buildAuthorizationServerMetadata,
   buildProtectedResourceMetadata,
   createOAuthManager,
   OAuthError,
 } from './oauth.mjs';
-import { normalizePathForCompare, SecurityError } from './security.mjs';
+import { computeLocalDirFingerprint, createCrossProcessScheduler } from './scheduler.mjs';
+import { SecurityError } from './security.mjs';
 import { BRIDGE_TOOL_DEFINITIONS, createBridgeToolExecutor } from './tools.mjs';
 
 const SERVER_NAME = 'gemini-ultra-worker-bridge';
@@ -65,6 +67,7 @@ const FORBIDDEN_FORWARD_HEADERS = new Set([
 const ALLOWED_LOCAL_REMOTE_ADDRS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
 const COMPANION_APPROVAL_RESOLVE_RE = /^\/api\/companion\/approvals\/([^/]+)\/resolve$/;
 const COMPANION_INTERJECT_WITHDRAW_RE = /^\/api\/companion\/interject\/([^/]+)$/;
+const SCHEDULER_TASK_GET_RE = /^\/api\/scheduler\/task\/([^/]+)$/;
 const ensuredAuditDirs = new Set();
 
 /**
@@ -289,9 +292,24 @@ export async function createBridgeServer(options = {}) {
     };
   }
 
+  const localDirFingerprint = computeLocalDirFingerprint(paths.localDir);
+  const scheduler = createCrossProcessScheduler({
+    statePath: paths.schedulerStatePath,
+    lockPath: paths.schedulerLockPath,
+    tasksDir: paths.tasksDir,
+    getConfig: getEffectiveConfig,
+    now: options.now,
+  });
+
   const executeTool = createBridgeToolExecutor({
     getConfig: getEffectiveConfig,
     tasksDir: paths.tasksDir,
+    resolveTaskContext(taskId) {
+      return scheduler.getTask(taskId);
+    },
+    onTaskActivity(taskId, toolName) {
+      scheduler.touchTask(taskId, { toolName });
+    },
   });
 
   const oauth = createOAuthManager({
@@ -401,7 +419,7 @@ export async function createBridgeServer(options = {}) {
       try {
         await companion.checkAndAwaitApproval(toolName, argsSummary);
         const rawResult = await executeTool(toolName, toolArgs);
-        const delivered = companion.consumePendingInterjections();
+        const delivered = companion.consumePendingInterjections(argsSummary.taskId || null);
         const finalResult = attachInterjectionsToResult(rawResult, delivered);
         const durationMs = Date.now() - startedAt;
 
@@ -509,15 +527,25 @@ export async function createBridgeServer(options = {}) {
       // 健康检查接口：绝不暴露 Token
       if (req.method === 'GET' && reqUrl.pathname === '/health') {
         const cfg = getEffectiveConfig();
+        const schedStatus = scheduler.getStatus();
         sendJson(res, 200, {
           ok: true,
           service: SERVER_NAME,
           version: SERVER_VERSION,
           bridgeDisplayName: cfg.bridgeDisplayName,
-          port: cfg.port,
+          port: actualPort,
           allowedRootsCount: cfg.allowedRoots.length,
           tunnelConfigured: Boolean(cfg.tunnelUrl),
           oauthEnabled: true,
+          localDirFingerprint,
+          scheduler: {
+            baseMaxConcurrency: schedStatus.baseMaxConcurrency,
+            maxDynamicConcurrency: schedStatus.maxDynamicConcurrency,
+            effectiveLimit: schedStatus.effectiveLimit,
+            activeCount: schedStatus.activeCount,
+            queueLength: schedStatus.queueLength,
+            inCooldown: schedStatus.inCooldown,
+          },
           timestamp: new Date().toISOString(),
         });
         return;
@@ -676,6 +704,82 @@ export async function createBridgeServer(options = {}) {
         return;
       }
 
+      // 本地弹性并发调度器 API（仅允许本机直连）
+      if (reqUrl.pathname.startsWith('/api/scheduler/')) {
+        if (!isLocalDirectRequest(req)) {
+          sendLocalJson(res, 403, {
+            error: 'Forbidden',
+            code: 'LOCAL_DIRECT_ONLY',
+            message: '本地调度器接口仅允许本机直连请求',
+          });
+          return;
+        }
+
+        if (req.method === 'GET' && reqUrl.pathname === '/api/scheduler/status') {
+          sendLocalJson(res, 200, { ok: true, ...scheduler.getStatus() });
+          return;
+        }
+
+        const taskMatch = reqUrl.pathname.match(SCHEDULER_TASK_GET_RE);
+        if (req.method === 'GET' && taskMatch) {
+          const taskId = decodeURIComponent(taskMatch[1]);
+          sendLocalJson(res, 200, { ok: true, task: scheduler.getTask(taskId) });
+          return;
+        }
+
+        if (req.method === 'POST') {
+          const rawBody = await readRequestBody(req);
+          let payload;
+          try {
+            payload = rawBody.trim() ? JSON.parse(rawBody) : {};
+          } catch {
+            sendLocalJson(res, 400, { error: '请求体必须是合法 JSON', code: 'INVALID_JSON' });
+            return;
+          }
+
+          if (reqUrl.pathname === '/api/scheduler/acquire') {
+            const out = scheduler.tryAcquire(payload);
+            companion.notifyEvent('scheduler_updated', out.status);
+            sendLocalJson(res, 200, { ok: true, ...out });
+            return;
+          }
+          if (reqUrl.pathname === '/api/scheduler/poll') {
+            const out = scheduler.pollQueue(payload);
+            if (out.acquired) {
+              companion.notifyEvent('scheduler_updated', out.status);
+            }
+            sendLocalJson(res, 200, { ok: true, ...out });
+            return;
+          }
+          if (reqUrl.pathname === '/api/scheduler/update') {
+            const out = scheduler.updateTask(payload?.taskId, payload);
+            if (out.status) companion.notifyEvent('scheduler_updated', out.status);
+            sendLocalJson(res, 200, { ok: true, ...out });
+            return;
+          }
+          if (reqUrl.pathname === '/api/scheduler/heartbeat') {
+            const out = scheduler.touchTask(payload?.taskId, payload);
+            sendLocalJson(res, 200, { ok: true, ...out });
+            return;
+          }
+          if (reqUrl.pathname === '/api/scheduler/release') {
+            const out = scheduler.release(payload?.taskId, payload);
+            companion.notifyEvent('scheduler_updated', out.status);
+            sendLocalJson(res, 200, { ok: true, ...out });
+            return;
+          }
+          if (reqUrl.pathname === '/api/scheduler/risk') {
+            const out = scheduler.reportRisk(payload);
+            companion.notifyEvent('scheduler_updated', out.status);
+            sendLocalJson(res, 200, { ok: true, ...out });
+            return;
+          }
+        }
+
+        sendLocalJson(res, 404, { error: 'Not Found' });
+        return;
+      }
+
       // 本地伴侣管理 API（硬性安全红线：仅允许本机直连且禁止包含明文 Token）
       if (reqUrl.pathname.startsWith('/api/companion/')) {
         if (!isLocalDirectRequest(req)) {
@@ -692,6 +796,7 @@ export async function createBridgeServer(options = {}) {
           sendLocalJson(res, 200, {
             ok: true,
             bridge: buildSafeBridgeInfo(cfg, actualPort),
+            scheduler: scheduler.getStatus(),
             ...companion.getState(),
           });
           return;
@@ -713,6 +818,7 @@ export async function createBridgeServer(options = {}) {
           writeSse('snapshot', {
             ok: true,
             bridge: buildSafeBridgeInfo(cfg, actualPort),
+            scheduler: scheduler.getStatus(),
             ...companion.getState(),
           });
 
@@ -821,28 +927,16 @@ export async function createBridgeServer(options = {}) {
           }
 
           const resolvedPath = path.resolve(rawTargetPath);
-          const cfg = getEffectiveConfig();
-          const currentRoots = Array.isArray(cfg.allowedRoots) ? [...cfg.allowedRoots] : [];
-          let nextRoots;
-
-          if (action === 'add') {
-            if (!fs.existsSync(resolvedPath) || !fs.statSync(resolvedPath).isDirectory()) {
-              sendLocalJson(res, 400, {
-                error: `目录不存在或不是有效目录: ${resolvedPath}`,
-                code: 'ROOT_DIR_NOT_FOUND',
-              });
-              return;
-            }
-            const targetKey = normalizePathForCompare(resolvedPath);
-            const exists = currentRoots.some((r) => normalizePathForCompare(r) === targetKey);
-            nextRoots = exists ? currentRoots : [...currentRoots, resolvedPath];
-          } else {
-            const targetKey = normalizePathForCompare(resolvedPath);
-            nextRoots = currentRoots.filter((r) => normalizePathForCompare(r) !== targetKey);
+          if (action === 'add' && (!fs.existsSync(resolvedPath) || !fs.statSync(resolvedPath).isDirectory())) {
+            sendLocalJson(res, 400, {
+              error: `目录不存在或不是有效目录: ${resolvedPath}`,
+              code: 'ROOT_DIR_NOT_FOUND',
+            });
+            return;
           }
 
-          const saved = saveConfigPatch(
-            { allowedRoots: nextRoots },
+          const saved = updateAllowedRootsAtomic(
+            { action, roots: [resolvedPath] },
             { projectRoot: options.projectRoot, configPath: options.configPath },
           );
           if (options.allowedRoots !== undefined) {
@@ -896,6 +990,7 @@ export async function createBridgeServer(options = {}) {
     paths,
     oauth,
     companion,
+    scheduler,
     getEffectiveConfig,
     async close() {
       companion.destroy();
@@ -910,6 +1005,20 @@ export async function createBridgeServer(options = {}) {
 
 /** CLI 直接启动入口 */
 async function main() {
+  const preLoaded = loadOrInitConfig();
+  if (fs.existsSync(preLoaded.paths.pidPath)) {
+    try {
+      const existing = JSON.parse(fs.readFileSync(preLoaded.paths.pidPath, 'utf8'));
+      const existingPid = Number(existing?.pid);
+      if (isPidAlive(existingPid) && existingPid !== process.pid) {
+        process.stderr.write(`[${SERVER_NAME}] 检测到已有存活 Bridge 实例 (pid=${existingPid})，拒绝重复启动。\n`);
+        process.exit(1);
+      }
+    } catch {
+      // 忽略损坏 pid 文件
+    }
+  }
+
   const instance = await createBridgeServer();
   const cfg = instance.getEffectiveConfig();
   fs.mkdirSync(instance.paths.localDir, { recursive: true });
