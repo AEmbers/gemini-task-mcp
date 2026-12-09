@@ -3,7 +3,7 @@
 ## Unreleased
 
 ### 仓库迁移至 `AEmbers/gemini-task-mcp` (#7)
-- 将 GitHub 仓库地址由 `AEmbers/gemini-ultra-worker` 迁移并同步为 `https://github.com/AEmbers/gemini-task-mcp`，同步更新 `README.md` 安装入口、`package.json` 的 `repository` / `homepage` / `bugs` 元数据、`rules/AGENTS.md` 与 `skills/gemini-ultra-worker/SKILL.md` 的仓库指引。
+- 将 GitHub 仓库地址由 `AEmbers/gemini-ultra-worker` 迁移并同步为 `https://github.com/AEmbers/gemini-task-mcp`，同步更新 `README.md` 安装入口、`package.json` 与 `plugin.json` 的 `repository` / `homepage` 元数据、`rules/AGENTS.md` 与 `skills/gemini-ultra-worker/SKILL.md` 的仓库指引。
 - 严格保持向后兼容：MCP 工具名（`gemini_ultra_*`）、环境变量（`GEMINI_ULTRA_*`）、插件名 `gemini-task`、MCP Server 键名 `mcp`、Bridge 显示名与本地 `.local` 运行时配置均未改动。
 
 ### 多会话多工作区弹性并发调度与隔离升级 (#7)

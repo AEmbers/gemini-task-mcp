@@ -3,6 +3,8 @@
   "displayName": "Gemini Task",
   "version": "0.2.0",
   "description": "将 Google AI Ultra 20x 网页端额度封装为受控外部子代理与本地 Streamable HTTP Bridge，支持白名单目录隔离、高危命令拦截、结构化审计与任务结果闭环回传。",
+  "homepage": "https://github.com/AEmbers/gemini-task-mcp#readme",
+  "repository": "https://github.com/AEmbers/gemini-task-mcp",
   "suggestedPrompts": [
     "先跑一次 gemini_ultra_doctor，检查本地 Bridge、公网隧道、白名单目录和 Ego 浏览器状态",
     "把当前仓库的目录白名单配置进 Bridge，然后只读派单给 Gemini Ultra 做一次全仓架构与潜在 Bug 排查",
