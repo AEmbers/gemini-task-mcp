@@ -22,7 +22,19 @@ description: 将 Google AI Ultra 20x 网页端额度封装为受控外部子代�
   - `action: "add_roots" | "remove_roots" | "configure_roots"`：在跨进程文件锁保护下原子增量追加/移除或配置 `allowedRoots`（`configure_roots` 支持 `merge: true`）、公网 `tunnelUrl` 与 `bridgeDisplayName`；
   - `action: "audit_tail"`：查看 `.local/audit.jsonl` 最近操作与安全拦截审计轨迹。
 - `gemini_ultra_dispatch`：创建唯一 `taskId`、向跨进程弹性并发调度器申请槽位（默认 `maxConcurrency = 5`、健康期动态扩至最高 `9`，超限自动 FIFO 排队，支持风控退避冷却与僵尸槽回收），经 `ego-browser` 在独立标签页投递任务（支持 `async: true` 后台监听落盘或 `dryRun: true` 协议预演；默认 `waitTimeoutMs` 为 `900000` 即 15 分钟，按 `taskId` 独立心跳活跃续命最长 30 分钟）。
-- `gemini_ultra_status` / `gemini_ultra_result`：查询任务生命周期与最终落盘结果。
+- `gemini_ultra_status` / `gemini_ultra_result`：查询任务生命周期与最终落盘结果；若任务卡在网页端权限弹窗/等待输入，`status` 会返回 `needsHumanAction: true`、`waitingForHuman`（`reason` / `toolName` / 中文授权指引）与 `waitingStateAlerts`。
+
+---
+
+## 一·补、网页端 MCP 权限弹窗/等待输入只读检测（Issue #8）
+
+当 Gemini 首次调用尚未授权的 MCP 工具（如 `Write File`）时，网页端会弹出 `要允许 Gemini 使用“Write File”吗？`（`始终允许` / `允许一次` / `不允许`）权限确认框。插件会：
+
+1. 任务静默超过 45 秒且结果未落盘时，对目标 `tabTargetId` 页签执行**纯只读 DOM 巡检**（每 30 秒复查；持续高频调用 Bridge 工具的任务有独立心跳，巡检 0 次、0 开销）；
+2. 命中 `MCP_TOOL_PERMISSION_REQUIRED` / `WEB_WAITING_FOR_USER_INPUT` 后立即转 `needs_human_action`、释放并发槽位，并调用 `task.handOff()` 呼出 Ego 窗口交由用户点击「始终允许」或前往「查看权限」；
+3. 在 Bridge Companion 面板顶部与 `gemini_ultra_status` 中高亮显示卡住的任务 `taskId` 与 `toolName`。
+
+**硬性安全边界**：巡检绝不 `page.goto`、绝不刷新、绝不自动点击任何授权按钮，也不伪造 `readOnlyHint` / `destructiveHint` 绕过权限确认；`task.finish({ keep })` 严格保留全部活跃并发页签。权限等待属于用户授权待点而非 Google 风控，只释放槽位、绝不触发并发上限收缩冷却。
 
 ---
 
@@ -61,4 +73,4 @@ description: 将 Google AI Ultra 20x 网页端额度封装为受控外部子代�
 ## 三、安全与故障处置边界
 - **路径隔离**：Bridge 仅放行 `allowedRoots` 内的真实规范路径（解析符号链接与盘符大小写），默认拦截 `.env`、`.env.*`、`.git/`、`local.config.json`、`id_rsa`、`*.pem`、`*.key` 及 `../` 编码穿越。
 - **高危命令拦截**：禁止 `rm -rf /`、`del /s /q`、`rd /s /q`、`format`、`shutdown`、`mkfs`、`git push --force`、`reg delete`、`diskpart` 及写盘重定向。
-- **人工接管（不绕过风控）**：若网页端未登录或触发验证码，任务会立刻转入 `needs_human_action` 并停止自动化，由用户在 Ego 浏览器中亲自完成后再重新派单。
+- **人工接管（不绕过风控）**：若网页端未登录、触发验证码，或卡在 MCP 工具权限弹窗 / 等待输入，任务会立刻转入 `needs_human_action` 并停止自动化，由用户在 Ego 浏览器中亲自完成（权限弹窗请点击「始终允许」或前往「查看权限」开启对应工具）后再重新派单。

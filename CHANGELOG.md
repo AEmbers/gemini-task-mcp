@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### 网页端 MCP 权限弹窗/等待输入只读检测与人工接管提醒 (#8)
+- **只读等待状态检测器（`src/dispatcher/ego-driver.mjs`）**：新增纯函数 `classifyGeminiTabWaitingState(snapshot)`，精准识别中英文 MCP 工具权限确认弹窗（`要允许 Gemini 使用“Write File”吗？` / `选择允许 Gemini 在此应用上执行操作` / `始终允许` / `允许一次` / `Always allow` / `Allow once`）、纯等待用户输入（`正在等待你输入` / `Waiting for your input`）、登录失效与 CAPTCHA，并提取 `toolName`；严格防误判——仅正文提到工具名但无真实权限按钮时恒返回 `waiting: false`。
+- **只读巡检执行器**：新增 `probeGeminiTabWaitingState`，复用 `.local/ego-delivery.lock` 短锁，仅定位 `tabTargetId` 对应页签采集可见 DOM 快照，**绝不 `page.goto`、绝不刷新、绝不点击任何授权按钮**；命中需人工介入状态时通过独立脚本调用 `task.handOff()` 呼出 Ego 窗口，并以 `task.finish({ keep: keepLabels })` 严格保留全部活跃并发任务页签。
+- **闲置巡检与槽位安全释放（`src/mcp/server.mjs`、`src/bridge/scheduler.mjs`）**：`waitForTaskResultFile` 新增可注入 `probeWaitingState`、`staleProbeDelayMs`（默认 45s）与 `staleProbeIntervalMs`（默认 30s）；持续有该任务专属心跳时巡检 0 次，静默达标后命中即提前结束并转 `needs_human_action`（记录 `reason` / `toolName` / `url` / `spaceId` / 中文授权指引），同步与异步模式均生效；`isRiskTrigger` 将 `MCP_TOOL_PERMISSION_REQUIRED` 与 `WEB_WAITING_FOR_USER_INPUT` 排除在风控冷却之外。
+- **伴侣面板告警（`src/bridge/companion.mjs`、`src/bridge/server.mjs`、`sidecars/ultra_companion/ui.mjs`）**：新增 `/api/companion/waiting` 本机直连上报与 `waitingStateAlerts` 状态字段，伴侣面板顶部高亮卡在权限弹窗/等待输入的 `taskId` 与 `toolName`，`gemini_ultra_status` 同步返回 `needsHumanAction` 与 `waitingStateAlerts`；任务成功执行工具后自动清除告警。
+- **测试（`tests/waiting-state.props.test.mjs`）**：新增确定性 PRNG 属性测试覆盖分类器防误判负样本、巡检时序不变量、调度冷却隔离不变量与巡检脚本安全红线，全量 9 个套件 56 项测试 100% 通过。
+
 ### 仓库迁移至 `AEmbers/gemini-task-mcp` (#7)
 - 将 GitHub 仓库地址由 `AEmbers/gemini-ultra-worker` 迁移并同步为 `https://github.com/AEmbers/gemini-task-mcp`，同步更新 `README.md` 安装入口、`package.json` 与 `plugin.json` 的 `repository` / `homepage` 元数据、`rules/AGENTS.md` 与 `skills/gemini-ultra-worker/SKILL.md` 的仓库指引。
 - 严格保持向后兼容：MCP 工具名（`gemini_ultra_*`）、环境变量（`GEMINI_ULTRA_*`）、插件名 `gemini-task`、MCP Server 键名 `mcp`、Bridge 显示名与本地 `.local` 运行时配置均未改动。

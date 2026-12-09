@@ -11,6 +11,9 @@ import {
   ConcurrencyGuard,
   detectEgoBrowser,
   dispatchViaEgoBrowser,
+  HUMAN_ACTION_GUIDANCE,
+  probeGeminiTabWaitingState,
+  WAITING_STATE_REASONS,
 } from '../dispatcher/ego-driver.mjs';
 import {
   buildDispatchPrompt,
@@ -38,6 +41,10 @@ export const MAX_WAIT_TIMEOUT_MS = 1_800_000;
 export const DEFAULT_ACTIVITY_EXTEND_MS = 300_000;
 /** 含自动续命在内的兜底总超时上限（30 分钟） */
 export const DEFAULT_MAX_TOTAL_TIMEOUT_MS = 1_800_000;
+/** 任务静默多久后开始只读巡检网页端权限弹窗（45 秒） */
+export const DEFAULT_STALE_PROBE_DELAY_MS = 45_000;
+/** 首次巡检后再次复查的间隔（30 秒） */
+export const DEFAULT_STALE_PROBE_INTERVAL_MS = 30_000;
 
 /** MCP 工具列表定义 */
 export const MCP_TOOLS = [
@@ -95,7 +102,7 @@ export const MCP_TOOLS = [
   },
   {
     name: 'gemini_ultra_dispatch',
-    description: '创建标准派单任务单并通过 ego-browser 投递到 Google AI Ultra 网页端（跨进程弹性并发默认 5 / 动态最高 9 / 超限 FIFO 排队），等待或异步监听 .local/tasks/<taskId>.json 结果。',
+    description: '创建标准派单任务单并通过 ego-browser 投递到 Google AI Ultra 网页端（跨进程弹性并发默认 5 / 动态最高 9 / 超限 FIFO 排队），等待或异步监听 .local/tasks/<taskId>.json 结果；任务静默后会只读巡检网页端权限弹窗/等待输入并自动移交人工。',
     inputSchema: {
       type: 'object',
       required: ['allowedRoot', 'goal'],
@@ -144,7 +151,7 @@ export const MCP_TOOLS = [
   },
   {
     name: 'gemini_ultra_status',
-    description: '查询指定任务（或最近任务列表）当前状态与本地 Bridge .local/audit.jsonl 关联审计轨迹。',
+    description: '查询指定任务（或最近任务列表）当前状态与本地 Bridge .local/audit.jsonl 关联审计轨迹；卡在网页端 MCP 权限弹窗/等待输入时返回 needsHumanAction、toolName 与 waitingStateAlerts。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -299,7 +306,14 @@ function readFileMtimeMsSafe(filePath) {
 }
 
 /**
- * 等待 `.local/tasks/<taskId>.json` 落盘，并支持基于 Bridge 审计活动时间的自动续命。
+ * 等待 `.local/tasks/<taskId>.json` 落盘，并支持基于 Bridge 审计活动时间的自动续命，
+ * 以及任务静默后的**只读**网页端等待状态巡检（权限弹窗 / 等待输入 / 登录 / CAPTCHA）。
+ *
+ * 巡检时序不变量：
+ * - 任务持续有该 taskId 专属心跳（Bridge 工具调用）时，绝不触发任何巡检（0 次开销）；
+ * - 静默超过 `staleProbeDelayMs` 后首次巡检，之后每 `staleProbeIntervalMs` 复查一次；
+ * - 一旦命中 `needs_human_action`，立即提前结束等待并返回该状态，不再死等总超时。
+ *
  * @param {string} tasksDir
  * @param {string} taskId
  * @param {number} timeoutMs
@@ -309,7 +323,10 @@ function readFileMtimeMsSafe(filePath) {
  *   getLastActivityMs?: () => (number | null | undefined),
  *   activityExtendMs?: number,
  *   maxTotalTimeoutMs?: number,
- *   now?: () => number
+ *   now?: () => number,
+ *   probeWaitingState?: () => Promise<object> | object,
+ *   staleProbeDelayMs?: number,
+ *   staleProbeIntervalMs?: number,
  * }} [options]
  */
 export async function waitForTaskResultFile(tasksDir, taskId, timeoutMs, pollIntervalMs = 1500, options = {}) {
@@ -321,6 +338,15 @@ export async function waitForTaskResultFile(tasksDir, taskId, timeoutMs, pollInt
   const activityExtendMs = Number.isFinite(options?.activityExtendMs) && options.activityExtendMs >= 0
     ? options.activityExtendMs
     : DEFAULT_ACTIVITY_EXTEND_MS;
+  const staleProbeDelayMs = Number.isFinite(options?.staleProbeDelayMs) && options.staleProbeDelayMs >= 0
+    ? options.staleProbeDelayMs
+    : DEFAULT_STALE_PROBE_DELAY_MS;
+  const staleProbeIntervalMs = Number.isFinite(options?.staleProbeIntervalMs) && options.staleProbeIntervalMs >= 0
+    ? options.staleProbeIntervalMs
+    : DEFAULT_STALE_PROBE_INTERVAL_MS;
+  const probeWaitingState = typeof options?.probeWaitingState === 'function' ? options.probeWaitingState : null;
+  let lastProbeAtMs = null;
+
   const hardMaxDeadlineMs = startedAtMs + maxTotalTimeoutMs;
   let deadline = Math.min(hardMaxDeadlineMs, startedAtMs + timeoutMs);
 
@@ -348,6 +374,39 @@ export async function waitForTaskResultFile(tasksDir, taskId, timeoutMs, pollInt
     if (nowFn() >= deadline) {
       break;
     }
+
+    if (probeWaitingState) {
+      const currentMs = nowFn();
+      const idleSinceMs = Math.max(startedAtMs, Number.isFinite(lastActivityMs) ? Number(lastActivityMs) : 0);
+      const idleMs = currentMs - idleSinceMs;
+      const shouldProbe = idleMs >= staleProbeDelayMs
+        && (lastProbeAtMs === null || currentMs - lastProbeAtMs >= staleProbeIntervalMs);
+      if (shouldProbe) {
+        lastProbeAtMs = currentMs;
+        let probeResult = null;
+        try {
+          probeResult = await probeWaitingState();
+        } catch {
+          probeResult = null;
+        }
+        if (probeResult && typeof probeResult === 'object' && probeResult.waiting === true) {
+          const reason = probeResult.reason || WAITING_STATE_REASONS.MCP_TOOL_PERMISSION_REQUIRED;
+          return {
+            status: TASK_STATES.NEEDS_HUMAN_ACTION,
+            reason,
+            toolName: probeResult.toolName || null,
+            url: probeResult.url || null,
+            spaceId: probeResult.spaceId || null,
+            tabTargetId: probeResult.tabTargetId || null,
+            message: probeResult.message || HUMAN_ACTION_GUIDANCE,
+            handedOff: Boolean(probeResult.handedOff),
+            waitingState: probeResult,
+            source: 'tab_waiting_probe',
+          };
+        }
+      }
+    }
+
     await new Promise((r) => setTimeout(r, pollIntervalMs));
   }
   return null;
@@ -626,14 +685,50 @@ export function createMcpServerCore(options = {}) {
       MAX_WAIT_TIMEOUT_MS,
     );
     const schedulerClient = buildSchedulerClient();
-    const waitOptions = {
-      getLastActivityMs: () => schedulerClient.getTaskLastActivityMs(record.taskId),
-      activityExtendMs: Number.isFinite(options.activityExtendMs)
-        ? options.activityExtendMs
-        : DEFAULT_ACTIVITY_EXTEND_MS,
-      maxTotalTimeoutMs: Number.isFinite(options.maxTotalTimeoutMs)
-        ? Math.max(waitTimeoutMs, options.maxTotalTimeoutMs)
-        : Math.max(waitTimeoutMs, DEFAULT_MAX_TOTAL_TIMEOUT_MS),
+    /** 派单成功后回填，用于构造只读巡检所需的 tabTargetId */
+    let driverResRef = {};
+
+    /**
+     * 构造等待选项；`probeWaitingState` 仅在拿到 tabTargetId 后启用，且可被测试注入覆盖。
+     * 正常高频调用工具的任务有持续心跳，巡检 0 次、0 开销。
+     */
+    const buildWaitOptions = () => {
+      const waitOptions = {
+        getLastActivityMs: () => schedulerClient.getTaskLastActivityMs(record.taskId),
+        activityExtendMs: Number.isFinite(options.activityExtendMs)
+          ? options.activityExtendMs
+          : DEFAULT_ACTIVITY_EXTEND_MS,
+        maxTotalTimeoutMs: Number.isFinite(options.maxTotalTimeoutMs)
+          ? Math.max(waitTimeoutMs, options.maxTotalTimeoutMs)
+          : Math.max(waitTimeoutMs, DEFAULT_MAX_TOTAL_TIMEOUT_MS),
+        staleProbeDelayMs: Number.isFinite(options.staleProbeDelayMs)
+          ? options.staleProbeDelayMs
+          : DEFAULT_STALE_PROBE_DELAY_MS,
+        staleProbeIntervalMs: Number.isFinite(options.staleProbeIntervalMs)
+          ? options.staleProbeIntervalMs
+          : DEFAULT_STALE_PROBE_INTERVAL_MS,
+      };
+
+      const tabTargetId = typeof driverResRef.targetId === 'string' ? driverResRef.targetId.trim() : '';
+      if (!dryRun && tabTargetId) {
+        if (typeof options.probeWaitingState === 'function') {
+          waitOptions.probeWaitingState = () => options.probeWaitingState({
+            taskId: record.taskId,
+            tabTargetId,
+            spaceName: options.egoSpaceName,
+          });
+        } else {
+          waitOptions.probeWaitingState = () => probeGeminiTabWaitingState({
+            taskId: record.taskId,
+            tabTargetId,
+            egoScriptsDir: paths.egoScriptsDir,
+            egoDeliveryLockPath: paths.egoDeliveryLockPath,
+            spaceName: options.egoSpaceName,
+            activeTabTargetIds: () => schedulerClient.listActiveTabTargetIds(record.taskId),
+          });
+        }
+      }
+      return waitOptions;
     };
 
     // 创建任务记录（queued）并申请并发槽位（超限自动进入跨进程 FIFO 队列等待）
@@ -691,6 +786,11 @@ export function createMcpServerCore(options = {}) {
         await schedulerClient.release(record.taskId, { status: finalStatus, reason });
       } catch {
         // 忽略调度器释放异常
+      }
+      try {
+        await schedulerClient.clearWaitingState(record.taskId);
+      } catch {
+        // 忽略告警清理异常
       }
     };
 
@@ -750,6 +850,66 @@ export function createMcpServerCore(options = {}) {
       if (!dryRun && !taskUpdatedInLock) {
         await syncTabBinding(driverRes);
       }
+      driverResRef = driverRes || {};
+
+      /**
+       * 将任务转为 needs_human_action 并安全释放调度槽位。
+       * 注意：`MCP_TOOL_PERMISSION_REQUIRED` / `WEB_WAITING_FOR_USER_INPUT` 属于用户授权待点，
+       * 由 scheduler.isRiskTrigger 白名单排除，绝不触发风控并发收缩冷却。
+       */
+      const markNeedsHumanAction = async (probeResult) => {
+        const latest = readTaskBundle(paths.tasksDir, record.taskId).meta || record;
+        const reason = probeResult.reason || WAITING_STATE_REASONS.MCP_TOOL_PERMISSION_REQUIRED;
+        const waitingForHuman = {
+          reason,
+          toolName: probeResult.toolName || null,
+          url: probeResult.url || null,
+          spaceId: probeResult.spaceId || null,
+          tabTargetId: probeResult.tabTargetId || driverResRef.targetId || null,
+          message: probeResult.message || HUMAN_ACTION_GUIDANCE,
+          handedOff: Boolean(probeResult.handedOff),
+          detectedAt: new Date().toISOString(),
+        };
+
+        if (!TERMINAL_STATES.has(latest.status)) {
+          try {
+            record = {
+              ...transitionTaskState(latest, TASK_STATES.NEEDS_HUMAN_ACTION, reason),
+              waitingForHuman,
+            };
+            saveTaskMeta(paths.tasksDir, record);
+          } catch {
+            record = latest;
+          }
+        } else {
+          record = latest;
+        }
+
+        // 释放槽位（权限/输入等待原因不会触发风控冷却）
+        if (legacyGuard) legacyGuard.release(record.taskId);
+        try {
+          await schedulerClient.release(record.taskId, { status: TASK_STATES.NEEDS_HUMAN_ACTION, reason });
+        } catch {
+          // 忽略调度器释放异常
+        }
+
+        // Bridge Companion 告警（伴侣面板 + gemini_ultra_status 高亮）
+        try {
+          await schedulerClient.reportWaitingState({
+            taskId: record.taskId,
+            reason,
+            toolName: waitingForHuman.toolName,
+            url: waitingForHuman.url,
+            spaceId: waitingForHuman.spaceId,
+            tabTargetId: waitingForHuman.tabTargetId,
+            message: waitingForHuman.message,
+          });
+        } catch {
+          // Bridge 离线时静默忽略，任务 .meta.json 已保留完整告警信息
+        }
+
+        return waitingForHuman;
+      };
 
       record = transitionTaskState(record, TASK_STATES.RUNNING, 'submitted_to_gemini_web');
       saveTaskMeta(paths.tasksDir, record);
@@ -759,8 +919,12 @@ export function createMcpServerCore(options = {}) {
           await releaseAll(TASK_STATES.COMPLETED, 'dry_run');
         } else {
           // 后台监听结果落盘；若超时则先将 .meta.json 推进到终态 failed 再释放并发槽位
-          void waitForTaskResultFile(paths.tasksDir, record.taskId, waitTimeoutMs, pollIntervalMs, waitOptions)
+          void waitForTaskResultFile(paths.tasksDir, record.taskId, waitTimeoutMs, pollIntervalMs, buildWaitOptions())
             .then(async (res) => {
+              if (res && res.source === 'tab_waiting_probe') {
+                await markNeedsHumanAction(res);
+                return;
+              }
               const latest = readTaskBundle(paths.tasksDir, record.taskId).meta || record;
               if (TERMINAL_STATES.has(latest.status)) {
                 await releaseAll(latest.status, latest.lastReason || 'already_terminal');
@@ -802,7 +966,7 @@ export function createMcpServerCore(options = {}) {
       }
 
       // 同步等待 .local/tasks/<taskId>.json 落盘
-      const result = await waitForTaskResultFile(paths.tasksDir, record.taskId, waitTimeoutMs, pollIntervalMs, waitOptions);
+      const result = await waitForTaskResultFile(paths.tasksDir, record.taskId, waitTimeoutMs, pollIntervalMs, buildWaitOptions());
       if (!result) {
         record = transitionTaskState(record, TASK_STATES.FAILED, 'wait_timeout');
         saveTaskMeta(paths.tasksDir, record);
@@ -813,6 +977,25 @@ export function createMcpServerCore(options = {}) {
           status: TASK_STATES.FAILED,
           error: `等待结果文件超时 (${waitTimeoutMs}ms)，可通过 gemini_ultra_status / gemini_ultra_result 继续排查`,
         }, true);
+      }
+
+      if (result.source === 'tab_waiting_probe') {
+        const waitingForHuman = await markNeedsHumanAction(result);
+        return mcpTextResult({
+          dispatched: true,
+          taskId: record.taskId,
+          status: record.status,
+          needsHumanAction: true,
+          reason: waitingForHuman.reason,
+          toolName: waitingForHuman.toolName,
+          message: waitingForHuman.message,
+          guidance: HUMAN_ACTION_GUIDANCE,
+          tabTargetId: waitingForHuman.tabTargetId,
+          url: waitingForHuman.url,
+          spaceId: waitingForHuman.spaceId,
+          handedOff: waitingForHuman.handedOff,
+          waitingForHuman,
+        });
       }
 
       const terminalStatus = TERMINAL_STATES.has(result.status) ? result.status : TASK_STATES.COMPLETED;
@@ -845,6 +1028,11 @@ export function createMcpServerCore(options = {}) {
     const { paths } = loadOrInitConfig({ projectRoot, configPath });
     const auditLimit = Number.parseInt(args?.auditLimit, 10) || 20;
     const recentAudit = readAuditTail(paths.auditLogPath, auditLimit);
+    const schedulerClient = buildSchedulerClient();
+    const companionState = await schedulerClient.getCompanionState().catch(() => null);
+    const waitingStateAlerts = Array.isArray(companionState?.waitingStateAlerts)
+      ? companionState.waitingStateAlerts
+      : [];
 
     if (args?.taskId) {
       const bundle = readTaskBundle(paths.tasksDir, args.taskId);
@@ -862,10 +1050,18 @@ export function createMcpServerCore(options = {}) {
         : TERMINAL_STATES.has(metaStatus)
           ? metaStatus
           : (bundle.result?.status || metaStatus || 'unknown');
+      const alert = waitingStateAlerts.find((item) => item?.taskId === bundle.taskId) || null;
+      const waitingForHuman = bundle.meta?.waitingForHuman || alert || null;
       return mcpTextResult({
         taskId: bundle.taskId,
         status: effectiveStatus,
         ...(lateResultRecovered ? { lateResultRecovered: true } : {}),
+        ...(waitingForHuman ? {
+          needsHumanAction: true,
+          waitingForHuman,
+          guidance: waitingForHuman.message || HUMAN_ACTION_GUIDANCE,
+        } : {}),
+        waitingStateAlerts: alert ? [alert] : [],
         meta: bundle.meta,
         result: bundle.result,
         recentAudit,
@@ -887,7 +1083,6 @@ export function createMcpServerCore(options = {}) {
       .sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)))
       .slice(0, 20);
 
-    const schedulerClient = buildSchedulerClient();
     const schedStatus = await schedulerClient.getStatus();
     const activeIds = legacyGuard
       ? legacyGuard.listActive()
@@ -896,6 +1091,7 @@ export function createMcpServerCore(options = {}) {
     return mcpTextResult({
       activeConcurrency: activeIds,
       concurrency: schedStatus,
+      waitingStateAlerts,
       tasks,
       recentAudit,
     });

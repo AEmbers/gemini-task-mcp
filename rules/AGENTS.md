@@ -29,13 +29,19 @@
 - **`gemini_ultra_dispatch`**：
   - 必填：`allowedRoot`（必须在 `allowedRoots` 白名单内，如 `"D:/dev/gemineko-control"`）、`goal`（清晰具体的任务目标与约束）
   - 常用可选：`mode`（`"read_only"` | `"read_write"`，按需传）、`contextFiles`（`string[]` 建议优先阅读文件）、`acceptanceCriteria`（`string[]` 验收清单）、`async`（`boolean`，长任务建议 `true` 立即返回 `taskId` 避免阻塞）、`waitTimeoutMs`（默认 `900000` 即 15 分钟，Bridge 持续活跃时自动续命至最长 30 分钟）
-- **`gemini_ultra_status`**：`{ taskId?: string, auditLimit?: number }` — 查任务状态与审计日志。
+- **`gemini_ultra_status`**：`{ taskId?: string, auditLimit?: number }` — 查任务状态与审计日志；若任务卡在网页端权限弹窗/等待输入，返回 `needsHumanAction: true`、`waitingForHuman`（含 `reason` / `toolName` / `url` / `spaceId` / 中文指引）与 `waitingStateAlerts`。
 - **`gemini_ultra_result`**：`{ taskId: string }` — 读取 `.local/tasks/<taskId>.json` 结构化结果。
 - **`gemini_ultra_bridge_control`**：`{ action: "status" | "start" | "stop" | "audit_tail" | "configure_roots" | "add_roots" | "remove_roots", allowedRoots?: string[], merge?: boolean, tunnelUrl?: string, bridgeDisplayName?: string, lines?: number }` — 启停 Bridge（带单实例启动锁）或原子增量更新白名单配置。
 
-## 4. 主控强制二次验收（严禁盲信结果）
+## 4. 网页端权限弹窗/等待输入的只读巡检与人工接管（Issue #8）
+- 任务静默超过 45 秒且结果未落盘时，`waitForTaskResultFile` 会对该任务 `tabTargetId` 页签做**纯只读 DOM 巡检**（每 30 秒复查）；持续高频调用 Bridge 工具的任务有心跳，巡检 0 次、0 开销。
+- 命中 `MCP_TOOL_PERMISSION_REQUIRED`（如 `要允许 Gemini 使用“Write File”吗？`）或 `WEB_WAITING_FOR_USER_INPUT` 时，任务立即转 `needs_human_action`、释放并发槽位并在 Bridge Companion 面板与 `gemini_ultra_status` 高亮 `taskId` / `toolName`。
+- **安全红线**：严禁在 `src/bridge/tools.mjs` 伪造 `readOnlyHint: true` / `destructiveHint: false` 绕过 Google 权限确认；严禁让浏览器脚本自动点击「始终允许 / 允许一次 / 不允许」；巡检绝不 `page.goto`、绝不刷新、绝不关闭其他并发页签，仅通过 `task.handOff()` 移交用户亲自授权。
+- 权限等待属于**用户授权待点而非 Google 风控/CAPTCHA**，只会释放槽位，绝不触发并发上限收缩冷却；真实 CAPTCHA/登录失效仍按原风控逻辑冷却退避。
+
+## 5. 主控强制二次验收（严禁盲信结果）
 - 收到 `.local/tasks/<taskId>.json` 回传的 `completed` 状态后，**严禁直接宣称交付完成**：
   1. 主控必须在本地仓库亲自执行 `git status` 与 `git diff` 逐行核对 `modifiedFiles` 实际改动；
   2. 主控必须亲自运行对应构建或测试命令（如 `npm test` / `cargo test` / `pytest`）验证全部通过；
   3. 对只读调研结论，主控须抽检关键文件行号确认无幻觉后再采纳。
-- 若返回 `needs_human_action`（如未登录或遇到人机验证/验证码），立即停手并引导用户在 Ego 浏览器中亲自处理，严禁尝试绕过验证。
+- 若返回 `needs_human_action`（如未登录、遇到人机验证/验证码，或网页端 MCP 工具权限弹窗/等待输入），立即停手并引导用户在 Ego 浏览器中亲自处理（权限弹窗请点击「始终允许」或前往「查看权限」开启对应工具），严禁尝试绕过验证或自动点击授权按钮。

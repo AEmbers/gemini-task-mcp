@@ -59,6 +59,23 @@ function normalizeState(raw) {
   };
 }
 
+/** 纯用户授权待点原因：需释放槽位并提醒人工，但绝不属于 Google 风控/限流冷却范畴 */
+export const PERMISSION_WAIT_REASONS = Object.freeze([
+  'MCP_TOOL_PERMISSION_REQUIRED',
+  'WEB_WAITING_FOR_USER_INPUT',
+]);
+
+/**
+ * 判断原因是否属于「用户授权待点」而非 Google 风控/CAPTCHA。
+ * 此类等待必须释放并发槽位并提醒人工，但绝不能触发并发上限收缩冷却。
+ * @param {string | undefined} reason
+ * @returns {boolean}
+ */
+export function isPermissionWaitReason(reason) {
+  const reasonStr = String(reason || '').trim();
+  return PERMISSION_WAIT_REASONS.includes(reasonStr);
+}
+
 /**
  * 判断原因是否属于风控 / CAPTCHA / 限流 / 登录态失效，应触发保守退避与冷却。
  * @param {string | undefined} status
@@ -68,6 +85,7 @@ function normalizeState(raw) {
 export function isRiskTrigger(status, reason) {
   const reasonStr = String(reason || '');
   if (reasonStr === 'EGO_BROWSER_MISSING') return false;
+  if (isPermissionWaitReason(reasonStr)) return false;
   if (status === 'needs_human_action') return true;
   return /captcha|human_check|rate_limit|429|not_logged_in|unusual_traffic/i.test(reasonStr);
 }
@@ -755,6 +773,21 @@ export function createSchedulerClient(options) {
     async reportRisk(payload) {
       const remote = await requestBridge('POST', '/api/scheduler/risk', payload);
       return remote || localScheduler.reportRisk(payload);
+    },
+
+    /** 向 Bridge Companion 上报「等待人工授权」告警（Bridge 离线时静默忽略） */
+    async reportWaitingState(payload) {
+      return await requestBridge('POST', '/api/companion/waiting', payload);
+    },
+
+    /** 读取 Bridge Companion 只读状态（含 waitingStateAlerts），Bridge 离线时返回 null */
+    async getCompanionState() {
+      return await requestBridge('GET', '/api/companion/state');
+    },
+
+    /** 清除指定 taskId 的等待人工告警 */
+    async clearWaitingState(taskId) {
+      return await requestBridge('DELETE', `/api/companion/waiting/${encodeURIComponent(taskId)}`);
     },
 
     async release(taskId, info) {

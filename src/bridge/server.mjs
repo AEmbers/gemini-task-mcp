@@ -67,6 +67,7 @@ const FORBIDDEN_FORWARD_HEADERS = new Set([
 const ALLOWED_LOCAL_REMOTE_ADDRS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
 const COMPANION_APPROVAL_RESOLVE_RE = /^\/api\/companion\/approvals\/([^/]+)\/resolve$/;
 const COMPANION_INTERJECT_WITHDRAW_RE = /^\/api\/companion\/interject\/([^/]+)$/;
+const COMPANION_WAITING_DELETE_RE = /^\/api\/companion\/waiting\/([^/]+)$/;
 const SCHEDULER_TASK_GET_RE = /^\/api\/scheduler\/task\/([^/]+)$/;
 const ensuredAuditDirs = new Set();
 
@@ -901,6 +902,30 @@ export async function createBridgeServer(options = {}) {
         if (req.method === 'DELETE' && withdrawMatch) {
           const interjectionId = decodeURIComponent(withdrawMatch[1]);
           const result = companion.withdrawInterjection(interjectionId);
+          sendLocalJson(res, 200, { ok: true, ...result });
+          return;
+        }
+
+        if (req.method === 'POST' && reqUrl.pathname === '/api/companion/waiting') {
+          const rawBody = await readRequestBody(req);
+          let payload;
+          try {
+            payload = rawBody.trim() ? JSON.parse(rawBody) : {};
+          } catch {
+            sendLocalJson(res, 400, { error: '请求体必须是合法 JSON', code: 'INVALID_JSON' });
+            return;
+          }
+          const alert = companion.reportWaitingState(payload);
+          companion.notifyEvent('waiting_state_updated', alert);
+          sendLocalJson(res, 200, { ok: true, alert });
+          return;
+        }
+
+        const waitingDeleteMatch = reqUrl.pathname.match(COMPANION_WAITING_DELETE_RE);
+        if (req.method === 'DELETE' && waitingDeleteMatch) {
+          const taskId = decodeURIComponent(waitingDeleteMatch[1]);
+          const result = companion.clearWaitingState(taskId);
+          companion.notifyEvent('waiting_state_cleared', { taskId, ...result });
           sendLocalJson(res, 200, { ok: true, ...result });
           return;
         }

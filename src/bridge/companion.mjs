@@ -23,6 +23,8 @@ export const DEFAULT_INTERJECTION_TTL_MS = 30 * 60 * 1000;
 export const MAX_DELIVERED_INTERJECTIONS = 50;
 export const MAX_APPROVAL_HISTORY = 100;
 export const MAX_RECENT_ACTIVITIES = 100;
+/** 等待人工授权告警的最长保留时间（2 小时），避免任务早已结束后仍残留提醒 */
+export const WAITING_ALERT_TTL_MS = 2 * 60 * 60 * 1000;
 
 /**
  * 判断工具所属权限分类。
@@ -148,6 +150,9 @@ export function createCompanionManager(options = {}) {
   /** @type {Array<object>} */
   let recentActivities = [];
 
+  /** @type {Map<string, object>} 卡在权限弹窗/等待输入、需要人工接管的 taskId 告警 */
+  const waitingStateAlerts = new Map();
+
   /** @type {Set<(event: { type: string, data: unknown, timestamp: string }) => void>} */
   const subscribers = new Set();
 
@@ -178,6 +183,61 @@ export function createCompanionManager(options = {}) {
     const beforeCount = pendingInterjections.length;
     pendingInterjections = pendingInterjections.filter((item) => currentMs < item.expiresAtMs);
     return pendingInterjections.length !== beforeCount;
+  }
+
+  function pruneExpiredWaitingAlerts() {
+    const currentMs = now();
+    for (const [taskId, alert] of Array.from(waitingStateAlerts.entries())) {
+      if (Number.isFinite(alert.expiresAtMs) && currentMs >= alert.expiresAtMs) {
+        waitingStateAlerts.delete(taskId);
+      }
+    }
+  }
+
+  /**
+   * 上报一条「等待人工授权/输入」告警，供伴侣面板与 `gemini_ultra_status` 高亮展示。
+   * @param {{
+   *   taskId: string,
+   *   reason?: string,
+   *   toolName?: string | null,
+   *   url?: string | null,
+   *   spaceId?: string | null,
+   *   message?: string,
+   *   tabTargetId?: string | null,
+   * }} payload
+   */
+  function reportWaitingState(payload = {}) {
+    const taskId = typeof payload?.taskId === 'string' ? payload.taskId.trim() : '';
+    if (!taskId) {
+      throw createHttpError(400, 'INVALID_TASK_ID', '等待人工告警必须提供非空 taskId');
+    }
+    const ts = now();
+    const alert = {
+      taskId,
+      reason: typeof payload?.reason === 'string' && payload.reason.trim()
+        ? payload.reason.trim()
+        : 'MCP_TOOL_PERMISSION_REQUIRED',
+      toolName: typeof payload?.toolName === 'string' && payload.toolName.trim() ? payload.toolName.trim() : null,
+      url: typeof payload?.url === 'string' && payload.url.trim() ? payload.url.trim() : null,
+      spaceId: typeof payload?.spaceId === 'string' && payload.spaceId.trim() ? payload.spaceId.trim() : null,
+      tabTargetId: typeof payload?.tabTargetId === 'string' && payload.tabTargetId.trim() ? payload.tabTargetId.trim() : null,
+      message: typeof payload?.message === 'string' && payload.message.trim()
+        ? payload.message.trim()
+        : '任务卡在网页端权限确认或等待输入，请在 Ego 浏览器中亲自处理。',
+      detectedAt: new Date(ts).toISOString(),
+      detectedAtMs: ts,
+      expiresAtMs: ts + WAITING_ALERT_TTL_MS,
+    };
+    waitingStateAlerts.set(taskId, alert);
+    return alert;
+  }
+
+  /** 清除指定 taskId 的等待人工告警（任务恢复或结束时调用） */
+  function clearWaitingState(taskId) {
+    const id = typeof taskId === 'string' ? taskId.trim() : '';
+    if (!id) return { cleared: false };
+    const cleared = waitingStateAlerts.delete(id);
+    return { cleared };
   }
 
   function settlePendingEntry(id, { status, decision, reason, error }) {
@@ -582,6 +642,11 @@ export function createCompanionManager(options = {}) {
       recentActivities.length = MAX_RECENT_ACTIVITIES;
     }
 
+    // 该任务随后成功执行了工具调用，说明用户已完成授权/输入，自动消除等待告警
+    if (taskId && entry.status === 'ok') {
+      waitingStateAlerts.delete(taskId);
+    }
+
     emit('activity_added', entry);
     return entry;
   }
@@ -605,6 +670,7 @@ export function createCompanionManager(options = {}) {
   /** 获取伴侣完整只读状态快照（绝不包含任何 Token） */
   function getState() {
     pruneExpiredInterjections();
+    pruneExpiredWaitingAlerts();
     return {
       policies: getPolicies(),
       sessionApprovedCategories: Array.from(sessionApprovedCategories),
@@ -613,6 +679,7 @@ export function createCompanionManager(options = {}) {
       pendingInterjections: pendingInterjections.map(toPublicInterjection),
       deliveredInterjections: [...deliveredInterjections],
       recentActivities: [...recentActivities],
+      waitingStateAlerts: Array.from(waitingStateAlerts.values()),
       serverTime: new Date(now()).toISOString(),
     };
   }
@@ -640,6 +707,8 @@ export function createCompanionManager(options = {}) {
     consumePendingInterjections,
     recordActivity,
     notifyEvent,
+    reportWaitingState,
+    clearWaitingState,
     subscribe,
     getState,
     destroy,

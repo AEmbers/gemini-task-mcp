@@ -833,6 +833,7 @@ export function renderCompanionHtml() {
           pendingInterjections: [],
           deliveredInterjections: [],
           recentActivities: [],
+          waitingStateAlerts: [],
         },
       };
 
@@ -955,8 +956,11 @@ export function renderCompanionHtml() {
         const activeCount = Number(sched.activeCount) || 0;
         const effLimit = Number(sched.effectiveLimit) || 5;
         const qLen = Number(sched.queueLength) || 0;
+        const waitingCount = Array.isArray(state.snapshot.waitingStateAlerts)
+          ? state.snapshot.waitingStateAlerts.length
+          : 0;
         const slotSummary = activeCount > 0 || qLen > 0
-          ? (' · 槽 ' + activeCount + '/' + effLimit + (qLen > 0 ? (' 队' + qLen) : ''))
+          ? (' · 槽 ' + activeCount + '/' + effLimit + (qLen > 0 ? (' 队' + qLen) : '') + (waitingCount > 0 ? (' · 待授权' + waitingCount) : ''))
           : '';
         el.statusText.textContent = (busy ? '处理中' : offline ? '已离线' : '在线') + slotSummary;
 
@@ -991,6 +995,7 @@ export function renderCompanionHtml() {
           ok: '成功',
           blocked: '已拦截',
           error: '异常',
+          needs_human_action: '等待人工处理',
         };
         return map[st] || st;
       }
@@ -1103,8 +1108,28 @@ export function renderCompanionHtml() {
         const activeTasks = Array.isArray(sched.activeTasks) ? sched.activeTasks : [];
         const queuedTasks = Array.isArray(sched.queuedTasks) ? sched.queuedTasks : [];
         const roots = Array.isArray(b.allowedRoots) ? b.allowedRoots : [];
+        const waitingAlerts = Array.isArray(state.snapshot.waitingStateAlerts) ? state.snapshot.waitingStateAlerts : [];
 
-        let html = '<div class="card">'
+        let html = '';
+
+        if (waitingAlerts.length > 0) {
+          html += '<div class="card pending">'
+            + '<div class="card-top"><span class="card-title">⚠ 等待人工处理（权限弹窗 / 等待输入）</span>'
+            + '<span class="pill denied">' + escapeHtml(waitingAlerts.length) + ' 个任务</span></div>'
+            + '<div class="root-list">';
+          for (const alert of waitingAlerts) {
+            html += '<div class="root-item">'
+              + '<span>' + escapeHtml(alert.taskId) + (alert.toolName ? (' · 工具 ' + escapeHtml(alert.toolName)) : '') + '</span>'
+              + '<span class="pill pending">' + escapeHtml(alert.reason || 'MCP_TOOL_PERMISSION_REQUIRED') + '</span>'
+              + '</div>'
+              + '<div class="meta-row"><span>' + escapeHtml(alert.message || '') + '</span></div>';
+          }
+          html += '</div>'
+            + '<div class="policy-desc">请在 Ego 浏览器点击「始终允许」或前往「查看权限」为 Gemini Task 开启对应工具权限；处理完成后任务会自动继续。</div>'
+            + '</div>';
+        }
+
+        html += '<div class="card">'
           + '<div class="card-top"><span class="card-title">跨进程弹性并发调度</span>'
           + '<span class="pill ' + (sched.inCooldown ? 'denied' : 'ok') + '">'
           + (sched.inCooldown ? '风控退避冷却中' : ('上限 ' + escapeHtml(sched.effectiveLimit ?? 9) + ' (基' + escapeHtml(sched.baseMaxConcurrency ?? 5) + '/动' + escapeHtml(sched.maxDynamicConcurrency ?? 9) + ')'))
@@ -1275,6 +1300,7 @@ export function renderCompanionHtml() {
             pendingInterjections: data.pendingInterjections || [],
             deliveredInterjections: data.deliveredInterjections || [],
             recentActivities: data.recentActivities || [],
+            waitingStateAlerts: data.waitingStateAlerts || [],
           };
           renderAll();
         } catch (err) {
@@ -1492,6 +1518,7 @@ export function renderCompanionHtml() {
               pendingInterjections: data.pendingInterjections || [],
               deliveredInterjections: data.deliveredInterjections || [],
               recentActivities: data.recentActivities || [],
+              waitingStateAlerts: data.waitingStateAlerts || [],
             };
             renderAll();
           } catch {}
@@ -1514,6 +1541,8 @@ export function renderCompanionHtml() {
           'activity_added',
           'roots_updated',
           'scheduler_updated',
+          'waiting_state_updated',
+          'waiting_state_cleared',
         ];
         for (const name of refreshEvents) {
           evtSource.addEventListener(name, () => {

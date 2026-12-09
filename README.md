@@ -19,6 +19,7 @@
   - 在 `mcp_config.json` 中以短服务名 `mcp` 注册（插件名 `gemini-task`，拼接后 `gemini-task_mcp`），暴露 `gemini_ultra_doctor`、`gemini_ultra_bridge_control`、`gemini_ultra_dispatch`、`gemini_ultra_status`、`gemini_ultra_result` 5 个工具（拼接后全名不超过 64 字符）。
   - 内置跨进程弹性并发调度器（默认 `maxConcurrency = 5`、健康期动态扩至 `maxDynamicConcurrency = 9`、超限进入跨进程 FIFO 队列、风控退避冷却与 PID/租约僵尸槽回收）、严格状态机（`queued -> dispatched -> running -> completed | failed | needs_human_action`）与按 `taskId` 隔离的工作区作用域/只读门禁。
   - 复用本机 Ego Lite 登录态，支持投递短锁 + 独立多标签页并发（绝不误杀其他活跃任务页签），遇到登录页或验证码立即停止并移交人工处理。
+  - **网页端 MCP 权限弹窗/等待输入只读检测（Issue #8）**：任务静默 45 秒后以 30 秒间隔对目标页签做**纯只读 DOM 巡检**，精准识别中英文权限弹窗（`要允许 Gemini 使用“Write File”吗？` / `始终允许` / `允许一次` / `Always allow` / `Allow once`）、纯等待输入与登录/CAPTCHA；命中后立即转为 `needs_human_action`、释放并发槽位并通过 `task.handOff()` 呼出 Ego 窗口交由用户亲自授权。巡检绝不 `page.goto`、绝不刷新、绝不自动点击任何授权按钮，且 `task.finish({ keep })` 严格保留全部活跃并发页签；权限等待属于用户授权待点，绝不触发风控并发冷却。
 
 ## 快速开始
 
@@ -61,7 +62,7 @@ gemini-ultra-worker/
 ├── sidecars/ultra_companion/ # Antigravity 右侧边栏审批伴侣 Sidecar 与 Web UI
 ├── skills/gemini-ultra-worker/SKILL.md
 ├── scripts/install-local.ps1
-├── tests/               # 8 个测试套件 / 50 项用例（含跨进程并发、确定性属性测试与 HTTP/Stdio 端到端测试）
+├── tests/               # 9 个测试套件 / 56 项用例（含跨进程并发、权限弹窗只读检测、确定性属性测试与 HTTP/Stdio 端到端测试）
 ├── CHANGELOG.md
 ├── plugin.json
 └── mcp_config.json
@@ -69,4 +70,4 @@ gemini-ultra-worker/
 
 ## 版本记录
 
-详见 [CHANGELOG.md](CHANGELOG.md)。最新进展包括多会话多工作区弹性并发调度器（默认 5 / 弹性最高 9 / 超限 FIFO 排队）、`taskId` 作用域与心跳隔离、跨进程原子白名单与单实例启动锁，并通过全部 8 个套件 50 项自动化测试。
+详见 [CHANGELOG.md](CHANGELOG.md)。最新进展包括网页端 MCP 权限弹窗/等待输入只读检测与人工接管提醒、多会话多工作区弹性并发调度器（默认 5 / 弹性最高 9 / 超限 FIFO 排队）、`taskId` 作用域与心跳隔离、跨进程原子白名单与单实例启动锁，并通过全部 9 个套件 56 项自动化测试。
