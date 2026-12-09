@@ -5,6 +5,8 @@ description: 将 Google AI Ultra 20x 网页端额度封装为受控外部子代�
 
 # Gemini Ultra Worker 使用与配置指南
 
+> 仓库地址：<https://github.com/AEmbers/gemini-task-mcp>
+
 本插件采用「**Antigravity Stdio MCP 调度器 + `ego-browser` 网页驱动 + 本地受控 Streamable HTTP Bridge**」三段式闭环架构：
 1. Antigravity 主控通过 `gemini_ultra_*` MCP 工具下发标准化任务单；
 2. `ego-driver` 复用本机 Ego Lite 已登录的 `gemini.google.com/app` 会话，通过短互斥锁在固定 `"Gemini Task"` Space 内自动投递 `@Gemini Task` 任务指令并支持独立多标签页真并发；

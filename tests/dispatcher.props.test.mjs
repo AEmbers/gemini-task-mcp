@@ -543,7 +543,7 @@ describe('Dispatcher 协议/状态机/并发锁属性测试与 MCP Stdio 测试'
     assert.ok(tail[14].msg.startsWith('中文日志条-1199-'));
   });
 
-  it('P8（120 组）：关联 AEmbers/gemini-ultra-worker#1 — Task 按钮轮询唤醒、fail-closed 拦截与 stdout/stderr 解析鲁棒性', () => {
+  it('P8（120 组）：关联 AEmbers/gemini-task-mcp#1 — Task 按钮轮询唤醒、fail-closed 拦截与 stdout/stderr 解析鲁棒性', () => {
     const seed = 20261238;
     const rng = createRng(seed);
 
@@ -577,7 +577,7 @@ describe('Dispatcher 协议/状态机/并发锁属性测试与 MCP Stdio 测试'
     }
   });
 
-  it('属性 A（120 组）：关联 AEmbers/gemini-ultra-worker#3 — computeEffectiveDeadline 活跃续命单调且受硬上限约束', () => {
+  it('属性 A（120 组）：关联 AEmbers/gemini-task-mcp#3 — computeEffectiveDeadline 活跃续命单调且受硬上限约束', () => {
     const seed = 20261239;
     const rng = createRng(seed);
 
@@ -623,7 +623,7 @@ describe('Dispatcher 协议/状态机/并发锁属性测试与 MCP Stdio 测试'
     }
   });
 
-  it('属性 B（100 组）：关联 AEmbers/gemini-ultra-worker#3 — Ego 脚本异常兜底、resultFilePath 直写与读回容错', () => {
+  it('属性 B（100 组）：关联 AEmbers/gemini-task-mcp#3 — Ego 脚本异常兜底、resultFilePath 直写与读回容错', () => {
     const seed = 20261240;
     const rng = createRng(seed);
     const resultDir = path.join(tempDir, 'ego-result-files');
@@ -718,7 +718,7 @@ describe('Dispatcher 协议/状态机/并发锁属性测试与 MCP Stdio 测试'
     assert.equal(statusPayload.lateResultRecovered, true);
   });
 
-  it('属性 C（100 组）：关联 AEmbers/gemini-ultra-worker#4 — 固定复用单一 Ego Space 且自动清理历史孤儿 Space', () => {
+  it('属性 C（100 组）：关联 AEmbers/gemini-task-mcp#4 — 固定复用单一 Ego Space 且自动清理历史孤儿 Space', () => {
     const seed = 20261241;
     const rng = createRng(seed);
 

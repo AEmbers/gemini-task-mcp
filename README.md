@@ -1,4 +1,6 @@
-# gemini-ultra-worker
+# Gemini Task MCP（gemini-ultra-worker）
+
+> 仓库地址：<https://github.com/AEmbers/gemini-task-mcp>
 
 将 **Google AI Ultra 20x 网页端额度** 封装为受控外部子代理与本地 Streamable HTTP Bridge 的 Antigravity 插件，零外部 npm 依赖，纯 Node.js ESM 实现。
 
@@ -22,7 +24,7 @@
 
 ### 1. 一键安装到 Antigravity 插件目录
 
-- **方式 A（推荐，Gemineko Hive / App 插件广场直装）**：打开插件广场，搜索或点击官方精选中的 **Gemini Ultra 20x 外部子代理** 一键安装，或直接粘贴仓库地址 `https://github.com/AEmbers/gemini-ultra-worker`。
+- **方式 A（推荐，Gemineko Hive / App 插件广场直装）**：打开插件广场，搜索或点击官方精选中的 **Gemini Ultra 20x 外部子代理** 一键安装，或直接粘贴仓库地址 `https://github.com/AEmbers/gemini-task-mcp`。
 - **方式 B（手动克隆部署）**：
 
 ```powershell

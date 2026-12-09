@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### 仓库迁移至 `AEmbers/gemini-task-mcp` (#7)
+- 将 GitHub 仓库地址由 `AEmbers/gemini-ultra-worker` 迁移并同步为 `https://github.com/AEmbers/gemini-task-mcp`，同步更新 `README.md` 安装入口、`package.json` 的 `repository` / `homepage` / `bugs` 元数据、`rules/AGENTS.md` 与 `skills/gemini-ultra-worker/SKILL.md` 的仓库指引。
+- 严格保持向后兼容：MCP 工具名（`gemini_ultra_*`）、环境变量（`GEMINI_ULTRA_*`）、插件名 `gemini-task`、MCP Server 键名 `mcp`、Bridge 显示名与本地 `.local` 运行时配置均未改动。
+
 ### 多会话多工作区弹性并发调度与隔离升级 (#7)
 - **跨进程弹性并发调度器（`src/bridge/scheduler.mjs` & `src/bridge/lock.mjs`）**：基于 `.local/scheduler.lock` 与 `.local/scheduler-state.json` 实现跨进程共享调度，默认 `maxConcurrency = 5`、健康期动态扩至 `maxDynamicConcurrency = 9`（硬上限 9），超限自动进入跨进程 FIFO 队列等待；支持风控/人机验证自动退避冷却及 PID 存活/租约 TTL 僵尸槽自动回收，`doctor` 与 `status` 实时暴露全局调度状态。
 - **Ego 投递短锁与多标签页真并发（`src/dispatcher/ego-driver.mjs` & `src/mcp/server.mjs`）**：通过 `.local/ego-delivery.lock` 串行化投递瞬间并立即释放；`planEgoTabAllocation` 与 `task.finish({ keep: keepLabels })` 严格保留所有其他正在并发运行的活跃任务页签，并在释放投递锁前完成 `tabTargetId` 原子绑定，杜绝多并发抢占覆盖。

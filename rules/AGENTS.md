@@ -1,5 +1,7 @@
 # Gemini Ultra Worker 网页端 Task 强制优先调度、自愈与验收规则
 
+> 仓库地址：<https://github.com/AEmbers/gemini-task-mcp>
+
 本插件固定驱动 **Google AI Ultra 20x 网页端 Task 模式**（无 `chat` 分流）并通过本地受控 MCP Bridge 读写白名单代码。网页端 Task 额度充裕，**默认积极消费，严禁以“省网页端额度”或“自己顺手更快”为由静默跳过**。
 
 ## 1. 强制优先路由与积极外派范围
