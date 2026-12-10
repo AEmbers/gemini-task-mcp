@@ -8,6 +8,7 @@ import {
   createCompanionManager,
 } from './companion.mjs';
 import { loadOrInitConfig, saveConfigPatch, updateAllowedRootsAtomic } from './config.mjs';
+import { verifyProcessIdentity } from './detached-launch.mjs';
 import { isPidAlive } from './lock.mjs';
 import {
   buildAuthorizationServerMetadata,
@@ -16,8 +17,11 @@ import {
   OAuthError,
 } from './oauth.mjs';
 import { computeLocalDirFingerprint, createCrossProcessScheduler } from './scheduler.mjs';
-import { SecurityError } from './security.mjs';
+import { appendSanitizedLog, redactSecrets, SecurityError } from './security.mjs';
 import { BRIDGE_TOOL_DEFINITIONS, createBridgeToolExecutor } from './tools.mjs';
+import { appendTaskEvent, buildTaskHandoff, readTaskAuditSummary, saveTaskHandoff } from '../dispatcher/events.mjs';
+import { isRecoverableFailedRecord, mutateTaskMetaAtomic, TASK_STATES, TERMINAL_STATES, transitionTaskState } from '../dispatcher/protocol.mjs';
+import { ensureWatchdogRunning } from '../watchdog/daemon.mjs';
 
 const SERVER_NAME = 'gemini-ultra-worker-bridge';
 const SERVER_VERSION = '0.2.0';
@@ -310,6 +314,67 @@ export async function createBridgeServer(options = {}) {
     },
     onTaskActivity(taskId, toolName) {
       scheduler.touchTask(taskId, { toolName });
+    },
+    async onTaskReported(resultRecord, { lateReport }) {
+      const taskId = resultRecord.taskId;
+      const cfg = getEffectiveConfig();
+      const knownSecrets = cfg.token ? [cfg.token] : [];
+      const resultStatus = TERMINAL_STATES.has(resultRecord.status)
+        ? resultRecord.status
+        : TASK_STATES.COMPLETED;
+      const reason = lateReport ? 'late_bridge_reported' : 'bridge_reported';
+
+      let prevStatus = null;
+      const updatedMeta = mutateTaskMetaAtomic(paths.tasksDir, taskId, (cur) => {
+        if (!cur) return null;
+        prevStatus = cur.status;
+        if (cur.status === TASK_STATES.CANCELLED || cur.cancelled) return null;
+        const allowLate = resultStatus === TASK_STATES.COMPLETED && isRecoverableFailedRecord(cur);
+        if (TERMINAL_STATES.has(cur.status) && !allowLate && cur.status === resultStatus) {
+          return null;
+        }
+        if (TERMINAL_STATES.has(cur.status) && !allowLate) return null;
+        const next = transitionTaskState(cur, resultStatus, reason, { allowLateRecovery: allowLate });
+        next.recoverySource = resultRecord.recoverySource || (allowLate ? 'late_bridge_tool' : 'bridge_tool');
+        next.verifiedByTool = true;
+        if (lateReport) next.lateReport = true;
+        return next;
+      });
+
+      if (updatedMeta) {
+        const auditSummary = readTaskAuditSummary(paths.auditLogPath, taskId);
+        const schedTask = scheduler.getTask(taskId);
+        const handoff = buildTaskHandoff({
+          taskId,
+          meta: updatedMeta,
+          result: resultRecord,
+          schedulerTask: schedTask,
+          auditSummary,
+          knownSecrets,
+        });
+        saveTaskHandoff(paths.tasksDir, handoff);
+        appendTaskEvent(
+          paths,
+          {
+            taskId,
+            groupId: updatedMeta.groupId || null,
+            prevStatus,
+            status: updatedMeta.status,
+            reason,
+            recoverySource: handoff.recoverySource,
+            summaryPreview: handoff.summary,
+          },
+          knownSecrets,
+        );
+      }
+
+      scheduler.release(taskId, { status: resultStatus, reason });
+      companion.clearWaitingState(taskId);
+      companion.notifyEvent('task_reported', {
+        taskId,
+        status: resultStatus,
+        lateReport: Boolean(lateReport),
+      });
     },
   });
 
@@ -996,6 +1061,11 @@ export async function createBridgeServer(options = {}) {
     }
   });
 
+  // 消除 Node 默认 5s keepAliveTimeout 与 nginx upstream 保持连接窗口的 502 竞态
+  server.keepAliveTimeout = 65_000;
+  server.headersTimeout = 70_000;
+  server.requestTimeout = 300_000;
+
   const initialConfig = getEffectiveConfig();
   await new Promise((resolve, reject) => {
     server.once('error', reject);
@@ -1028,36 +1098,172 @@ export async function createBridgeServer(options = {}) {
   };
 }
 
+function appendBridgeLifecycleLog(logPath, level, message, knownSecrets = []) {
+  if (!logPath) return;
+  try {
+    appendSanitizedLog(logPath, {
+      level,
+      message,
+      knownSecrets,
+    });
+  } catch {
+    // 忽略生命周期日志写入失败
+  }
+}
+
+function safeStderrWrite(text) {
+  try {
+    process.stderr.write(text);
+  } catch {
+    // 忽略无 stdio 句柄场景下的写入异常
+  }
+}
+
+async function probeLocalBridgeIdentity(host, port, expectedFingerprint, timeoutMs = 1000) {
+  const rawHost = String(host || '127.0.0.1').trim();
+  const targetHost = rawHost === '0.0.0.0' || rawHost === '::' ? '127.0.0.1' : rawHost;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(`http://${targetHost}:${port}/health`, { signal: controller.signal });
+    const data = await res.json().catch(() => null);
+    return {
+      reachable: res.ok && Boolean(data?.ok),
+      fingerprintMatched: data?.localDirFingerprint ? data.localDirFingerprint === expectedFingerprint : true,
+      data,
+    };
+  } catch {
+    return { reachable: false, fingerprintMatched: false, data: null };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function checkExistingBridgeAlive(existing, config, expectedFingerprint) {
+  const existingPid = Number(existing?.pid);
+  if (!Number.isInteger(existingPid) || existingPid <= 0 || existingPid === process.pid) {
+    return { alive: false, pid: null };
+  }
+  if (!isPidAlive(existingPid)) {
+    return { alive: false, pid: existingPid };
+  }
+  if (existing?.localDirFingerprint && existing.localDirFingerprint !== expectedFingerprint) {
+    return { alive: false, pid: existingPid };
+  }
+
+  const probe = await probeLocalBridgeIdentity(
+    existing?.host || config?.host || '127.0.0.1',
+    existing?.port || config?.port || 37820,
+    expectedFingerprint,
+    1000,
+  );
+  if (probe.reachable) {
+    return { alive: probe.fingerprintMatched, pid: existingPid };
+  }
+
+  // 若 /health 暂不可达，校验 PID 身份与启动年龄，防止 Windows PID 复用误判
+  const identity = verifyProcessIdentity(existingPid, { commandLinePattern: /server\.mjs/i }, { bypassCache: true });
+  if (identity.matched === false) {
+    return { alive: false, pid: existingPid };
+  }
+  const startedAtMs = Date.parse(existing?.startedAt || '') || 0;
+  const ageMs = startedAtMs > 0 ? Date.now() - startedAtMs : Number.POSITIVE_INFINITY;
+  if (ageMs <= 10_000 && identity.alive) {
+    return { alive: true, pid: existingPid };
+  }
+  return { alive: false, pid: existingPid };
+}
+
 /** CLI 直接启动入口 */
 async function main() {
   const preLoaded = loadOrInitConfig();
+  const knownSecrets = preLoaded.config?.token ? [preLoaded.config.token] : [];
+  const logPath = preLoaded.paths.bridgeLogPath;
+  const localDirFingerprint = computeLocalDirFingerprint(preLoaded.paths.localDir);
+  const launchMethod = process.env.GEMINI_ULTRA_LAUNCH_METHOD || 'direct';
+
+  process.on('uncaughtException', (err) => {
+    appendBridgeLifecycleLog(logPath, 'FATAL', `uncaughtException: ${err?.stack || err?.message || err}`, knownSecrets);
+    safeStderrWrite(`[${SERVER_NAME}] FATAL uncaughtException: ${redactSecrets(err?.message || err, knownSecrets)}\n`);
+    process.exit(1);
+  });
+
+  process.on('unhandledRejection', (reason) => {
+    const detail = reason instanceof Error ? reason.stack || reason.message : String(reason);
+    appendBridgeLifecycleLog(logPath, 'ERROR', `unhandledRejection: ${detail}`, knownSecrets);
+  });
+
   if (fs.existsSync(preLoaded.paths.pidPath)) {
     try {
       const existing = JSON.parse(fs.readFileSync(preLoaded.paths.pidPath, 'utf8'));
-      const existingPid = Number(existing?.pid);
-      if (isPidAlive(existingPid) && existingPid !== process.pid) {
-        process.stderr.write(`[${SERVER_NAME}] 检测到已有存活 Bridge 实例 (pid=${existingPid})，拒绝重复启动。\n`);
+      const aliveCheck = await checkExistingBridgeAlive(existing, preLoaded.config, localDirFingerprint);
+      if (aliveCheck.alive) {
+        appendBridgeLifecycleLog(
+          logPath,
+          'WARN',
+          `拒绝重复启动: 已有存活 Bridge 实例 pid=${aliveCheck.pid} fingerprint=${localDirFingerprint}`,
+          knownSecrets,
+        );
+        safeStderrWrite(`[${SERVER_NAME}] 检测到已有存活 Bridge 实例 (pid=${aliveCheck.pid})，拒绝重复启动。\n`);
         process.exit(1);
       }
+      fs.rmSync(preLoaded.paths.pidPath, { force: true });
     } catch {
       // 忽略损坏 pid 文件
     }
   }
 
+  try {
+    fs.rmSync(preLoaded.paths.bridgeStopIntentPath, { force: true });
+  } catch {
+    // 忽略停机标记清理
+  }
+
   const instance = await createBridgeServer();
+  instance.server.on('error', (err) => {
+    appendBridgeLifecycleLog(logPath, 'ERROR', `http.Server error: ${err?.stack || err?.message || err}`, knownSecrets);
+  });
+
   const cfg = instance.getEffectiveConfig();
   fs.mkdirSync(instance.paths.localDir, { recursive: true });
   fs.writeFileSync(
     instance.paths.pidPath,
-    JSON.stringify({ pid: process.pid, host: instance.host, port: instance.port, startedAt: new Date().toISOString() }),
+    JSON.stringify({
+      pid: process.pid,
+      ppid: process.ppid,
+      host: instance.host,
+      port: instance.port,
+      version: SERVER_VERSION,
+      launchMethod,
+      localDirFingerprint,
+      startedAt: new Date().toISOString(),
+    }),
     'utf8',
   );
 
-  process.stderr.write(
+  appendBridgeLifecycleLog(
+    logPath,
+    'INFO',
+    `Bridge started pid=${process.pid} ppid=${process.ppid} version=${SERVER_VERSION} launchMethod=${launchMethod} listen=${instance.host}:${instance.port} allowedRoots=${cfg.allowedRoots.length} fingerprint=${localDirFingerprint}`,
+    knownSecrets,
+  );
+  safeStderrWrite(
     `[${SERVER_NAME}] Listening on http://${instance.host}:${instance.port}/mcp (bridge="${cfg.bridgeDisplayName}", allowedRoots=${cfg.allowedRoots.length})\n`,
   );
 
-  const cleanup = async () => {
+  if (process.env.GEMINI_ULTRA_DISABLE_WATCHDOG !== '1') {
+    try {
+      ensureWatchdogRunning(instance.paths, { projectRoot: instance.paths.projectRoot, configPath: instance.paths.configPath, waitReadyMs: 0 });
+    } catch (err) {
+      appendBridgeLifecycleLog(logPath, 'WARN', `Watchdog 懒启动异常: ${err?.message || err}`, knownSecrets);
+    }
+  }
+
+  let shuttingDown = false;
+  const cleanup = async (signal) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    appendBridgeLifecycleLog(logPath, 'INFO', `Bridge shutting down on signal=${signal} pid=${process.pid}`, knownSecrets);
     try {
       if (fs.existsSync(instance.paths.pidPath)) {
         fs.unlinkSync(instance.paths.pidPath);
@@ -1069,13 +1275,25 @@ async function main() {
     process.exit(0);
   };
 
-  process.on('SIGINT', () => void cleanup());
-  process.on('SIGTERM', () => void cleanup());
+  process.on('SIGINT', () => void cleanup('SIGINT'));
+  process.on('SIGTERM', () => void cleanup('SIGTERM'));
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
   main().catch((err) => {
-    process.stderr.write(`[${SERVER_NAME}] 启动失败: ${err.stack || err.message}\n`);
+    try {
+      const preLoaded = loadOrInitConfig();
+      const knownSecrets = preLoaded.config?.token ? [preLoaded.config.token] : [];
+      appendBridgeLifecycleLog(
+        preLoaded.paths.bridgeLogPath,
+        'FATAL',
+        `Bridge 启动失败: ${err?.stack || err?.message || err}`,
+        knownSecrets,
+      );
+    } catch {
+      // 忽略启动失败兜底日志异常
+    }
+    safeStderrWrite(`[${SERVER_NAME}] 启动失败: ${err.stack || err.message}\n`);
     process.exit(1);
   });
 }

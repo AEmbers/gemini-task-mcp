@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -34,7 +35,44 @@ export const WAITING_STATE_REASONS = Object.freeze({
   WEB_WAITING_FOR_USER_INPUT: 'WEB_WAITING_FOR_USER_INPUT',
   NOT_LOGGED_IN: 'NOT_LOGGED_IN',
   CAPTCHA_OR_HUMAN_CHECK: 'CAPTCHA_OR_HUMAN_CHECK',
+  RESPONSE_FINISHED: 'RESPONSE_FINISHED',
+  WEB_CONNECTION_FAILED: 'WEB_CONNECTION_FAILED',
 });
+
+/** 已知网页端本地服务连接失败 / 超时中断横幅特征 */
+export const WEB_ERROR_BANNER_RE = /(?:本地服务连接错误|任务执行因本地服务连接错误失败|502\s+Bad\s+Gateway|DEADLINE_EXCEEDED|诊断环境初始化因服务连接故障而失败|503\s+Service\s+Unavailable)/i;
+
+/**
+ * 计算文本的 SHA-256 摘要，用于轨 2 连续两次采样稳定性校验。
+ * @param {string} text
+ * @returns {string}
+ */
+export function computeResponseHash(text) {
+  return crypto.createHash('sha256').update(String(text || ''), 'utf8').digest('hex');
+}
+
+/**
+ * 判断可见按钮文本是否为「停止生成」动作按钮。
+ * @param {string} text
+ * @returns {boolean}
+ */
+export function isStopButtonText(text) {
+  const raw = typeof text === 'string' ? text.replace(/\s+/g, ' ').trim() : '';
+  if (!raw) return false;
+  return /^(?:停止回答|停止生成|停止|stop\s+generating|stop\s+response|stop)(?=$|[\s.,!?:;()（）\[\]【】])/i.test(raw);
+}
+
+/**
+ * 判断可见按钮文本是否为回复结束后的反馈/操作按钮（排除行内代码块复制按钮 `复制代码` / `Copy code`）。
+ * @param {string} text
+ * @returns {boolean}
+ */
+export function isFeedbackButtonText(text) {
+  const raw = typeof text === 'string' ? text.replace(/\s+/g, ' ').trim() : '';
+  if (!raw) return false;
+  if (/^(?:复制代码|copy\s+code)(?=$|[\s.,!?:;()（）\[\]【】])/i.test(raw)) return false;
+  return /^(?:答得好|答得不好|复制|good\s+response|bad\s+response|copy(?:\s+response)?)(?=$|[\s.,!?:;()（）\[\]【】])/i.test(raw);
+}
 
 /** 命中权限/输入等待时给用户的清晰中文指引 */
 export const HUMAN_ACTION_GUIDANCE = '请在 Ego 浏览器点击「始终允许」或前往「查看权限」为 Gemini Task 开启该工具权限，然后等待任务继续。';
@@ -98,15 +136,28 @@ export function extractPermissionToolName(bodyText) {
  *   title?: string,
  *   bodyText?: string,
  *   bodySample?: string,
+ *   mainText?: string,
+ *   lastResponseText?: string,
+ *   dialogText?: string,
+ *   webErrorBanner?: string | boolean,
  *   buttons?: string[],
  *   hasInput?: boolean,
  *   hasRecaptchaFrame?: boolean,
  *   hasSignInCta?: boolean,
+ *   hasStopButton?: boolean,
+ *   hasFeedbackButtons?: boolean,
+ *   hasPermissionButtons?: boolean,
  * }} [snapshot]
  * @returns {{
  *   waiting: boolean,
- *   status: 'running' | 'needs_human_action',
+ *   status: 'running' | 'needs_human_action' | 'response_finished' | 'failed',
  *   reason: string | null,
+ *   responseState: string,
+ *   responseFinished: boolean,
+ *   webConnectionFailed: boolean,
+ *   hasStopButton: boolean,
+ *   hasFeedbackButtons: boolean,
+ *   hasPermissionButtons: boolean,
  *   toolName: string | null,
  *   message: string,
  *   url: string,
@@ -116,30 +167,43 @@ export function classifyGeminiTabWaitingState(snapshot = {}) {
   const snap = snapshot && typeof snapshot === 'object' ? snapshot : {};
   const url = typeof snap.url === 'string' ? snap.url : '';
   const lowerUrl = url.toLowerCase();
-  const bodyText = typeof snap.bodyText === 'string'
-    ? snap.bodyText
-    : (typeof snap.bodySample === 'string' ? snap.bodySample : '');
+  const dialogText = typeof snap.dialogText === 'string' ? snap.dialogText : '';
+  const mainText = typeof snap.mainText === 'string'
+    ? snap.mainText
+    : (typeof snap.bodyText === 'string'
+      ? snap.bodyText
+      : (typeof snap.bodySample === 'string' ? snap.bodySample : ''));
+  const lastResponseText = typeof snap.lastResponseText === 'string' && snap.lastResponseText
+    ? snap.lastResponseText
+    : mainText;
+  const effectiveBodyText = dialogText && mainText
+    ? `${dialogText}\n${mainText}`
+    : (dialogText || mainText);
+
   const buttons = Array.isArray(snap.buttons)
     ? snap.buttons.filter((item) => typeof item === 'string')
     : [];
-  const hasPermissionButtons = buttons.some(isPermissionPromptButtonText);
+  const hasPermissionButtons = Boolean(snap.hasPermissionButtons) || buttons.some(isPermissionPromptButtonText);
+  const hasStopButton = Boolean(snap.hasStopButton) || buttons.some(isStopButtonText);
+  const hasFeedbackButtons = Boolean(snap.hasFeedbackButtons) || buttons.some(isFeedbackButtonText);
 
-  const running = {
-    waiting: false,
-    status: 'running',
-    reason: null,
-    toolName: null,
-    message: '',
-    url,
+  const baseFlags = {
+    responseFinished: false,
+    webConnectionFailed: false,
+    hasStopButton,
+    hasFeedbackButtons,
+    hasPermissionButtons,
   };
 
   const hasRecaptchaFrame = Boolean(snap.hasRecaptchaFrame);
-  const captchaText = /verify you are human|unusual traffic|i'm not a robot|人机验证|安全验证|验证码/i.test(bodyText);
+  const captchaText = /verify you are human|unusual traffic|i'm not a robot|人机验证|安全验证|验证码/i.test(effectiveBodyText);
   if (hasRecaptchaFrame || lowerUrl.includes('/sorry/') || captchaText) {
     return {
       waiting: true,
       status: 'needs_human_action',
       reason: WAITING_STATE_REASONS.CAPTCHA_OR_HUMAN_CHECK,
+      responseState: WAITING_STATE_REASONS.CAPTCHA_OR_HUMAN_CHECK,
+      ...baseFlags,
       toolName: null,
       message: '检测到人机验证或验证码挑战，已停止自动操作，请用户在 Ego 浏览器中亲自完成。',
       url,
@@ -149,12 +213,14 @@ export function classifyGeminiTabWaitingState(snapshot = {}) {
   const hasSignInCta = Boolean(snap.hasSignInCta);
   const signedOut = lowerUrl.includes('accounts.google.com')
     || lowerUrl.includes('/signin')
-    || (snap.hasInput === false && (hasSignInCta || /\bsign in\b|登录/.test(bodyText)));
+    || (snap.hasInput === false && (hasSignInCta || /\bsign in\b|登录/.test(effectiveBodyText)));
   if (signedOut) {
     return {
       waiting: true,
       status: 'needs_human_action',
       reason: WAITING_STATE_REASONS.NOT_LOGGED_IN,
+      responseState: WAITING_STATE_REASONS.NOT_LOGGED_IN,
+      ...baseFlags,
       toolName: null,
       message: '检测到 Gemini 网页端未登录或需要重新验证账号，请在 Ego 浏览器中登录后重试。',
       url,
@@ -162,29 +228,89 @@ export function classifyGeminiTabWaitingState(snapshot = {}) {
   }
 
   if (hasPermissionButtons) {
-    const toolName = extractPermissionToolName(bodyText);
+    const toolName = extractPermissionToolName(effectiveBodyText);
     return {
       waiting: true,
       status: 'needs_human_action',
       reason: WAITING_STATE_REASONS.MCP_TOOL_PERMISSION_REQUIRED,
+      responseState: WAITING_STATE_REASONS.MCP_TOOL_PERMISSION_REQUIRED,
+      ...baseFlags,
       toolName,
       message: HUMAN_ACTION_GUIDANCE,
       url,
     };
   }
 
-  if (/正在等待你输入|等待你输入|waiting for your input/i.test(bodyText)) {
+  if (/正在等待你输入|等待你输入|waiting for your input/i.test(effectiveBodyText)) {
     return {
       waiting: true,
       status: 'needs_human_action',
       reason: WAITING_STATE_REASONS.WEB_WAITING_FOR_USER_INPUT,
+      responseState: WAITING_STATE_REASONS.WEB_WAITING_FOR_USER_INPUT,
+      ...baseFlags,
       toolName: null,
       message: 'Gemini 网页端正在等待你输入，请在 Ego 浏览器中查看并回复后继续。',
       url,
     };
   }
 
-  return running;
+  if (hasStopButton) {
+    return {
+      waiting: false,
+      status: 'running',
+      reason: null,
+      responseState: 'GENERATING',
+      ...baseFlags,
+      toolName: null,
+      message: '',
+      url,
+    };
+  }
+
+  const bannerStr = typeof snap.webErrorBanner === 'string' ? snap.webErrorBanner.trim() : '';
+  const hasExplicitBanner = Boolean(bannerStr) || snap.webErrorBanner === true;
+  const webErrorInResponse = WEB_ERROR_BANNER_RE.test(lastResponseText);
+
+  if (!hasStopButton && !hasPermissionButtons && (hasFeedbackButtons || hasExplicitBanner)) {
+    if (hasExplicitBanner || webErrorInResponse) {
+      return {
+        waiting: false,
+        status: 'failed',
+        reason: WAITING_STATE_REASONS.WEB_CONNECTION_FAILED,
+        responseState: WAITING_STATE_REASONS.WEB_CONNECTION_FAILED,
+        ...baseFlags,
+        responseFinished: true,
+        webConnectionFailed: true,
+        toolName: null,
+        message: bannerStr || '检测到 Gemini 网页端遭遇本地服务连接故障或请求超时并停止生成。',
+        url,
+      };
+    }
+
+    return {
+      waiting: false,
+      status: 'response_finished',
+      reason: WAITING_STATE_REASONS.RESPONSE_FINISHED,
+      responseState: WAITING_STATE_REASONS.RESPONSE_FINISHED,
+      ...baseFlags,
+      responseFinished: true,
+      webConnectionFailed: false,
+      toolName: null,
+      message: '检测到网页端已完成回答生成（未检测到停止按钮且出现反馈操作栏）。',
+      url,
+    };
+  }
+
+  return {
+    waiting: false,
+    status: 'running',
+    reason: null,
+    responseState: 'UNKNOWN',
+    ...baseFlags,
+    toolName: null,
+    message: '',
+    url,
+  };
 }
 
 /** 并发锁冲突异常 */
@@ -817,7 +943,6 @@ try {
       }
     }
   }
-  const keepLabels = Array.from(keepLabelSet);
 
   let targetPage = pages.find((p) => p && p.targetId === PAYLOAD.tabTargetId) || null;
   if (!targetPage) {
@@ -836,13 +961,21 @@ try {
           targetPage = null;
         }
       }
-      if (!targetPage && matched.page) {
-        targetPage = matched.page;
+      if ((!targetPage || typeof targetPage.evaluate !== "function") && matched.page) {
+        try {
+          targetPage = await task.adopt(matched.page);
+          if (targetPage && targetPage.label) {
+            keepLabelSet.add(targetPage.label);
+          }
+        } catch {
+          targetPage = null;
+        }
       }
     }
   }
+  const keepLabels = Array.from(keepLabelSet);
 
-  if (!targetPage) {
+  if (!targetPage || typeof targetPage.evaluate !== "function") {
     if (pagesRead) {
       await task.finish({ keep: keepLabels });
     }
@@ -850,7 +983,7 @@ try {
       ok: false,
       status: "tab_not_found",
       reason: "TAB_TARGET_NOT_FOUND",
-      message: "未在 Ego TaskSpace 中定位到目标页签",
+      message: "未在 Ego TaskSpace 中定位到可评估的目标页签",
       taskId: PAYLOAD.taskId,
       tabTargetId: PAYLOAD.tabTargetId,
       spaceId: task.spaceId,
@@ -858,6 +991,8 @@ try {
     });
   } else {
     const snapshot = await targetPage.evaluate(() => {
+      const NAV_EXCLUDE_SEL = 'nav, aside, [role="navigation"]';
+      const isInsideNav = (el) => Boolean(el && typeof el.closest === "function" && el.closest(NAV_EXCLUDE_SEL));
       const isVisible = (el) => {
         if (!el || typeof el.getBoundingClientRect !== "function") return false;
         const style = window.getComputedStyle(el);
@@ -867,25 +1002,104 @@ try {
         const rect = el.getBoundingClientRect();
         return rect.width > 0 && rect.height > 0;
       };
+
+      const extractCleanText = (root) => {
+        if (!root) return "";
+        if (isInsideNav(root)) return "";
+        const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+          acceptNode(node) {
+            const parent = node.parentElement;
+            if (!parent || isInsideNav(parent)) return NodeFilter.FILTER_REJECT;
+            const tag = parent.tagName;
+            if (tag === "SCRIPT" || tag === "STYLE" || tag === "NOSCRIPT") return NodeFilter.FILTER_REJECT;
+            return NodeFilter.FILTER_ACCEPT;
+          },
+        });
+        const chunks = [];
+        let cur;
+        while ((cur = walker.nextNode())) {
+          const val = cur.nodeValue;
+          if (val && val.trim()) chunks.push(val.trim());
+        }
+        return chunks.join("\\n");
+      };
+
+      const mainEl = document.querySelector('main, [role="main"]') || null;
+      const mainTextRaw = mainEl ? extractCleanText(mainEl) : extractCleanText(document.body);
+      const mainText = mainTextRaw.slice(-24000);
+
+      let lastResponseText = "";
+      const responseRoot = mainEl || document.body;
+      if (responseRoot) {
+        const respEls = Array.from(
+          responseRoot.querySelectorAll(
+            'model-response, [data-message-author-role="model"], [data-message-author-role="assistant"], .model-response-text, .response-container, message-content'
+          )
+        ).filter((el) => !isInsideNav(el) && isVisible(el));
+        for (let i = respEls.length - 1; i >= 0; i -= 1) {
+          const txt = extractCleanText(respEls[i]);
+          if (txt.trim()) {
+            lastResponseText = txt.slice(-24000);
+            break;
+          }
+        }
+      }
+      if (!lastResponseText) {
+        lastResponseText = mainText;
+      }
+
+      const dialogChunks = [];
+      for (const dlg of document.querySelectorAll('[role="dialog"], [role="alertdialog"], .cdk-overlay-container')) {
+        if (isInsideNav(dlg) || !isVisible(dlg)) continue;
+        const txt = extractCleanText(dlg);
+        if (txt.trim()) dialogChunks.push(txt.trim());
+      }
+      const dialogText = dialogChunks.join("\\n").slice(-6000);
+
+      let webErrorBanner = "";
+      if (responseRoot) {
+        for (const errEl of responseRoot.querySelectorAll('[role="alert"], .error-card, .tool-error, [data-test-id*="error"]')) {
+          if (isInsideNav(errEl) || !isVisible(errEl)) continue;
+          const txt = extractCleanText(errEl).trim();
+          if (txt) webErrorBanner = txt.slice(-1500);
+        }
+      }
+
       const buttonTexts = [];
       const seen = new Set();
-      for (const el of document.querySelectorAll('button, [role="button"], [role="menuitem"]')) {
-        if (!isVisible(el)) continue;
-        const text = ((el.innerText || el.textContent || "") + " " + (el.getAttribute("aria-label") || ""))
-          .replace(/\\s+/g, " ")
-          .trim();
-        if (!text || seen.has(text)) continue;
-        seen.add(text);
-        buttonTexts.push(text.slice(0, 80));
+      const buttonRoots = [];
+      if (mainEl) buttonRoots.push(mainEl);
+      for (const dlg of document.querySelectorAll('[role="dialog"], [role="alertdialog"], .cdk-overlay-container')) {
+        if (!isInsideNav(dlg)) buttonRoots.push(dlg);
+      }
+      if (buttonRoots.length === 0 && document.body) buttonRoots.push(document.body);
+
+      for (const root of buttonRoots) {
+        for (const el of root.querySelectorAll('button, [role="button"], [role="menuitem"]')) {
+          if (isInsideNav(el) || !isVisible(el)) continue;
+          const text = ((el.innerText || el.textContent || "") + " " + (el.getAttribute("aria-label") || ""))
+            .replace(/\\s+/g, " ")
+            .trim();
+          if (!text || seen.has(text)) continue;
+          seen.add(text);
+          buttonTexts.push(text.slice(0, 80));
+          if (buttonTexts.length >= 60) break;
+        }
         if (buttonTexts.length >= 60) break;
       }
+
       const inputEl = document.querySelector(
         'rich-textarea [contenteditable="true"], div.ql-editor[contenteditable="true"], textarea[aria-label], div[role="textbox"][contenteditable="true"]'
       );
+      const combinedBody = dialogText ? (dialogText + "\\n" + mainText).slice(-24000) : mainText;
       return {
         url: window.location.href,
         title: document.title || "",
-        bodyText: (document.body?.innerText || "").slice(0, 12000),
+        bodyText: combinedBody,
+        mainText,
+        lastResponseText,
+        dialogText,
+        webErrorBanner,
         buttons: buttonTexts,
         hasInput: Boolean(inputEl),
         hasRecaptchaFrame: Boolean(
@@ -1131,6 +1345,12 @@ export async function probeGeminiTabWaitingState(options = {}) {
         waiting: classified.waiting,
         status: classified.status,
         reason: classified.reason,
+        responseState: classified.responseState,
+        responseFinished: classified.responseFinished,
+        webConnectionFailed: classified.webConnectionFailed,
+        hasStopButton: classified.hasStopButton,
+        hasFeedbackButtons: classified.hasFeedbackButtons,
+        hasPermissionButtons: classified.hasPermissionButtons,
         toolName: classified.toolName,
         message: classified.message,
         url: classified.url || snapshot.url || '',

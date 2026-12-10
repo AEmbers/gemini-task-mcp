@@ -3,7 +3,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { writeJsonAtomic } from './config.mjs';
+import { withFileLockSync } from './lock.mjs';
 import { assertAllowedPath, assertSafeCommand, isSensitiveSegment, SecurityError } from './security.mjs';
+import { isRecoverableFailedRecord, TASK_STATES, transitionTaskState } from '../dispatcher/protocol.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -248,6 +250,7 @@ export const BRIDGE_TOOL_DEFINITIONS = [
           description: '本地命令或测试实测结果',
         },
         notes: { type: 'string', description: '补充说明、风险提示或未决项' },
+        idempotencyKey: { type: 'string', description: '可选幂等去重键，重复回传相同键时安全返回已保存结果' },
       },
     },
   },
@@ -261,10 +264,11 @@ export const BRIDGE_TOOL_DEFINITIONS = [
  *   tasksDir: string,
  *   resolveTaskContext?: (taskId: string) => (object | null),
  *   onTaskActivity?: (taskId: string, toolName: string) => void,
+ *   onTaskReported?: (record: object, info: { lateReport: boolean, existingMeta: object | null }) => Promise<void> | void,
  * }} context
  */
 export function createBridgeToolExecutor(context) {
-  const { getConfig, tasksDir, resolveTaskContext, onTaskActivity } = context;
+  const { getConfig, tasksDir, resolveTaskContext, onTaskActivity, onTaskReported } = context;
 
   function readMetaFallback(taskId) {
     if (!tasksDir) return null;
@@ -641,6 +645,9 @@ export function createBridgeToolExecutor(context) {
     if (typeof summary !== 'string' || !summary.trim()) {
       throw new Error('summary 必须为非空字符串');
     }
+    const idempotencyKey = typeof args?.idempotencyKey === 'string' && args.idempotencyKey.trim()
+      ? args.idempotencyKey.trim()
+      : null;
 
     const readJsonIfExists = (filePath) => {
       if (!fs.existsSync(filePath)) return null;
@@ -654,39 +661,128 @@ export function createBridgeToolExecutor(context) {
 
     const metaFile = path.join(tasksDir, `${taskId}.meta.json`);
     const targetFile = path.join(tasksDir, `${taskId}.json`);
-    const existingMeta = readJsonIfExists(metaFile);
-    if (existingMeta && ALLOWED_TASK_STATUSES.has(existingMeta.status)) {
-      const err = new Error(`任务 ${taskId} 已处于终态 (${existingMeta.status})，拒绝迟到回传覆写`);
-      err.code = 'TASK_ALREADY_TERMINAL';
-      throw err;
-    }
-    const existingResult = readJsonIfExists(targetFile);
-    if (existingResult && ALLOWED_TASK_STATUSES.has(existingResult.status)) {
-      const err = new Error(`任务 ${taskId} 结果已落盘并处于终态 (${existingResult.status})，拒绝重复覆写`);
-      err.code = 'TASK_ALREADY_TERMINAL';
-      throw err;
+    const reportLockPath = path.join(tasksDir, `${taskId}.report.lock`);
+
+    const outcome = withFileLockSync(reportLockPath, () => {
+      const existingResult = readJsonIfExists(targetFile);
+      if (existingResult) {
+        if (
+          existingResult.status === TASK_STATES.COMPLETED
+          || (idempotencyKey && existingResult.idempotencyKey === idempotencyKey)
+        ) {
+          return {
+            idempotentHit: true,
+            response: {
+              saved: true,
+              alreadySaved: true,
+              idempotent: true,
+              taskId,
+              status: existingResult.status,
+              taskFile: targetFile,
+              reportedAt: existingResult.reportedAt || null,
+            },
+          };
+        }
+        if (ALLOWED_TASK_STATUSES.has(existingResult.status)) {
+          const err = new Error(`任务 ${taskId} 结果已落盘并处于终态 (${existingResult.status})，拒绝重复覆写`);
+          err.code = 'TASK_ALREADY_TERMINAL';
+          throw err;
+        }
+      }
+
+      const existingMeta = readJsonIfExists(metaFile);
+      let isLateRecovery = false;
+      if (existingMeta) {
+        if (existingMeta.status === TASK_STATES.CANCELLED || existingMeta.cancelled === true) {
+          // 人工已取消的任务严禁覆盖，仅旁路留存 .late.json 供审计
+          try {
+            writeJsonAtomic(path.join(tasksDir, `${taskId}.late.json`), {
+              taskId,
+              status,
+              summary: summary.trim(),
+              modifiedFiles: Array.isArray(args?.modifiedFiles)
+                ? args.modifiedFiles.filter((f) => typeof f === 'string')
+                : [],
+              testResults: args?.testResults ?? null,
+              notes: typeof args?.notes === 'string' ? args.notes : '',
+              reportedAt: new Date().toISOString(),
+              ignoredReason: 'task_cancelled',
+            });
+          } catch {
+            // 忽略旁路审计写入失败
+          }
+          const err = new Error(`任务 ${taskId} 已被人工取消 (${existingMeta.status})，拒绝覆写终态`);
+          err.code = 'TASK_ALREADY_TERMINAL';
+          throw err;
+        }
+
+        isLateRecovery = status === TASK_STATES.COMPLETED && isRecoverableFailedRecord(existingMeta);
+        if (!isLateRecovery && ALLOWED_TASK_STATUSES.has(existingMeta.status)) {
+          const err = new Error(`任务 ${taskId} 已处于终态 (${existingMeta.status})，拒绝迟到回传覆写`);
+          err.code = 'TASK_ALREADY_TERMINAL';
+          throw err;
+        }
+      }
+
+      const record = {
+        taskId,
+        status,
+        summary: summary.trim(),
+        modifiedFiles: Array.isArray(args?.modifiedFiles)
+          ? args.modifiedFiles.filter((f) => typeof f === 'string')
+          : [],
+        testResults: args?.testResults ?? null,
+        notes: typeof args?.notes === 'string' ? args.notes : '',
+        recoverySource: isLateRecovery ? 'late_bridge_tool' : 'bridge_tool',
+        verifiedByTool: true,
+        ...(isLateRecovery ? { lateReport: true } : {}),
+        ...(idempotencyKey ? { idempotencyKey } : {}),
+        reportedAt: new Date().toISOString(),
+      };
+
+      writeJsonAtomic(targetFile, record);
+
+      if (isLateRecovery && existingMeta) {
+        const updatedMeta = transitionTaskState(
+          existingMeta,
+          TASK_STATES.COMPLETED,
+          'late_bridge_reported',
+          { allowLateRecovery: true },
+        );
+        updatedMeta.recoverySource = 'late_bridge_tool';
+        updatedMeta.verifiedByTool = true;
+        updatedMeta.lateReport = true;
+        writeJsonAtomic(metaFile, updatedMeta);
+      }
+
+      return {
+        idempotentHit: false,
+        record,
+        isLateRecovery,
+        existingMeta,
+        response: {
+          saved: true,
+          taskId,
+          status,
+          ...(isLateRecovery ? { lateReport: true, recoverySource: 'late_bridge_tool' } : {}),
+          taskFile: targetFile,
+          reportedAt: record.reportedAt,
+        },
+      };
+    });
+
+    if (!outcome.idempotentHit && typeof onTaskReported === 'function') {
+      try {
+        await onTaskReported(outcome.record, {
+          lateReport: outcome.isLateRecovery,
+          existingMeta: outcome.existingMeta,
+        });
+      } catch {
+        // 回调通知异常不阻断工具返回已落盘结果
+      }
     }
 
-    const record = {
-      taskId,
-      status,
-      summary: summary.trim(),
-      modifiedFiles: Array.isArray(args?.modifiedFiles)
-        ? args.modifiedFiles.filter((f) => typeof f === 'string')
-        : [],
-      testResults: args?.testResults ?? null,
-      notes: typeof args?.notes === 'string' ? args.notes : '',
-      reportedAt: new Date().toISOString(),
-    };
-
-    writeJsonAtomic(targetFile, record);
-    return {
-      saved: true,
-      taskId,
-      status,
-      taskFile: targetFile,
-      reportedAt: record.reportedAt,
-    };
+    return outcome.response;
   }
 
   const handlers = {

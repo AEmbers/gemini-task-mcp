@@ -225,6 +225,7 @@ describe('Dispatcher 协议/状态机/并发锁属性测试与 MCP Stdio 测试'
         ...process.env,
         GEMINI_ULTRA_LOCAL_DIR: localSandbox,
         GEMINI_ULTRA_CONFIG_PATH: path.join(localSandbox, 'local.config.json'),
+        GEMINI_ULTRA_DISABLE_WATCHDOG: '1',
       },
       stdio: ['pipe', 'pipe', 'pipe'],
     });
@@ -273,6 +274,7 @@ describe('Dispatcher 协议/状态机/并发锁属性测试与 MCP Stdio 测试'
         'gemini_ultra_dispatch',
         'gemini_ultra_status',
         'gemini_ultra_result',
+        'gemini_ultra_await',
       ]);
 
       const doctor = await rpc(3, 'tools/call', {
@@ -321,7 +323,7 @@ describe('Dispatcher 协议/状态机/并发锁属性测试与 MCP Stdio 测试'
 
     // 从 src/mcp/server.mjs 动态导入工具定义做全量长度断言
     return import('../src/mcp/server.mjs').then(({ MCP_TOOLS }) => {
-      assert.equal(MCP_TOOLS.length, 5);
+      assert.equal(MCP_TOOLS.length, 6);
       for (const serverKey of serverKeys) {
         for (const tool of MCP_TOOLS) {
           const fullName = `mcp_${pluginJson.name}_${serverKey}_${tool.name}`;

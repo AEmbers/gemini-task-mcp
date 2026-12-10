@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DEFAULT_BRIDGE_CONFIG, writeJsonAtomic } from '../bridge/config.mjs';
+import { withFileLockSync } from '../bridge/lock.mjs';
 import { assertValidTaskId } from '../bridge/tools.mjs';
 
 /** 任务状态枚举 */
@@ -12,13 +13,40 @@ export const TASK_STATES = Object.freeze({
   COMPLETED: 'completed',
   FAILED: 'failed',
   NEEDS_HUMAN_ACTION: 'needs_human_action',
+  CANCELLED: 'cancelled',
 });
 
-/** 终态集合 */
+/** 终态集合（与既有 Bridge report_task_result 状态集保持兼容） */
 export const TERMINAL_STATES = new Set([
   TASK_STATES.COMPLETED,
   TASK_STATES.FAILED,
   TASK_STATES.NEEDS_HUMAN_ACTION,
+]);
+
+/** 完整终态集合（含人工显式取消） */
+export const ALL_TERMINAL_STATES = new Set([
+  TASK_STATES.COMPLETED,
+  TASK_STATES.FAILED,
+  TASK_STATES.NEEDS_HUMAN_ACTION,
+  TASK_STATES.CANCELLED,
+]);
+
+/** 允许迟到补录或 Watchdog 补偿收敛的超时/孤儿类 failed 原因集合 */
+export const RECOVERABLE_FAILURE_REASONS = new Set([
+  'wait_timeout',
+  'async_wait_timeout',
+  'async_wait_error',
+  'watchdog_timeout',
+  'orphan_recovered',
+  'orphan_tab_closed_after_restart',
+  'orphan_process_lost',
+]);
+
+/** 允许迟到补录/补偿的迁移原因 */
+export const LATE_RECOVERY_TRANSITION_REASONS = new Set([
+  'late_bridge_reported',
+  'watchdog_reconcile',
+  'dom_plus_git',
 ]);
 
 /** 状态机合法迁移表 */
@@ -27,21 +55,25 @@ export const ALLOWED_TRANSITIONS = Object.freeze({
     TASK_STATES.DISPATCHED,
     TASK_STATES.FAILED,
     TASK_STATES.NEEDS_HUMAN_ACTION,
+    TASK_STATES.CANCELLED,
   ],
   [TASK_STATES.DISPATCHED]: [
     TASK_STATES.RUNNING,
     TASK_STATES.COMPLETED,
     TASK_STATES.FAILED,
     TASK_STATES.NEEDS_HUMAN_ACTION,
+    TASK_STATES.CANCELLED,
   ],
   [TASK_STATES.RUNNING]: [
     TASK_STATES.COMPLETED,
     TASK_STATES.FAILED,
     TASK_STATES.NEEDS_HUMAN_ACTION,
+    TASK_STATES.CANCELLED,
   ],
   [TASK_STATES.COMPLETED]: [],
   [TASK_STATES.FAILED]: [],
   [TASK_STATES.NEEDS_HUMAN_ACTION]: [],
+  [TASK_STATES.CANCELLED]: [],
 });
 
 /** 非法状态迁移异常 */
@@ -70,20 +102,57 @@ export function generateTaskId() {
 }
 
 /**
- * 检查状态迁移是否合法。
- * @param {string} fromState
- * @param {string} toState
+ * 判断任务记录是否属于「因超时或孤儿判定而失败，允许迟到补录为 completed」的可恢复失败态。
+ * 严格禁止覆盖 `cancelled` 或其他明确业务/人工终态。
+ * @param {object | null | undefined} record
  * @returns {boolean}
  */
-export function canTransition(fromState, toState) {
+export function isRecoverableFailedRecord(record) {
+  if (!record || typeof record !== 'object') return false;
+  if (record.status !== TASK_STATES.FAILED || record.cancelled === true) {
+    return false;
+  }
+  const reason = typeof record.lastReason === 'string' ? record.lastReason.trim() : '';
+  if (!reason) return false;
+  return RECOVERABLE_FAILURE_REASONS.has(reason) || reason.startsWith('orphan_');
+}
+
+/**
+ * 检查状态迁移是否合法。
+ * 当提供 `{ allowLateRecovery, reason, record }` 且满足超时/孤儿可恢复条件时，
+ * 允许 `failed -> completed` 合法迁移（`late_bridge_reported` / `watchdog_reconcile` / `dom_plus_git`）。
+ * @param {string} fromState
+ * @param {string} toState
+ * @param {{ allowLateRecovery?: boolean, reason?: string, record?: object | null }} [context]
+ * @returns {boolean}
+ */
+export function canTransition(fromState, toState, context = {}) {
   const allowed = ALLOWED_TRANSITIONS[fromState];
   if (!Array.isArray(allowed)) return false;
-  return allowed.includes(toState);
+  if (allowed.includes(toState)) return true;
+
+  if (fromState === TASK_STATES.FAILED && toState === TASK_STATES.COMPLETED) {
+    const reason = typeof context?.reason === 'string' ? context.reason.trim() : '';
+    const recoveryRequested = Boolean(context?.allowLateRecovery) || LATE_RECOVERY_TRANSITION_REASONS.has(reason);
+    if (recoveryRequested && isRecoverableFailedRecord(context?.record)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**
  * 创建初始任务状态记录（初始状态为 `queued`）。
- * @param {{ taskId?: string, allowedRoot: string, mode?: 'read_only' | 'read_write', goal: string, bridgeDisplayName?: string }} params
+ * @param {{
+ *   taskId?: string,
+ *   allowedRoot: string,
+ *   mode?: 'read_only' | 'read_write',
+ *   goal: string,
+ *   bridgeDisplayName?: string,
+ *   groupId?: string | null,
+ *   notifyTarget?: object | null,
+ *   baselineGit?: object | null,
+ * }} params
  */
 export function createTaskRecord(params) {
   const taskId = params.taskId ? assertValidTaskId(params.taskId) : generateTaskId();
@@ -97,6 +166,10 @@ export function createTaskRecord(params) {
     allowedRoot: path.resolve(params.allowedRoot),
     goal: String(params.goal || '').trim(),
     bridgeDisplayName: String(params.bridgeDisplayName || DEFAULT_BRIDGE_CONFIG.bridgeDisplayName).trim(),
+    ...(typeof params.groupId === 'string' && params.groupId.trim() ? { groupId: params.groupId.trim() } : {}),
+    ...(params.notifyTarget && typeof params.notifyTarget === 'object' ? { notifyTarget: params.notifyTarget } : {}),
+    ...(params.baselineGit && typeof params.baselineGit === 'object' ? { baselineGit: params.baselineGit } : {}),
+    notifiedTransitions: [],
     createdAt: now,
     updatedAt: now,
     history: [
@@ -115,13 +188,18 @@ export function createTaskRecord(params) {
  * @param {object} record
  * @param {string} nextState
  * @param {string} [reason='']
+ * @param {{ allowLateRecovery?: boolean }} [options]
  * @returns {object} 更新后的新状态记录
  */
-export function transitionTaskState(record, nextState, reason = '') {
+export function transitionTaskState(record, nextState, reason = '', options = {}) {
   if (!record || typeof record !== 'object' || !record.status) {
     throw new Error('无效的任务记录对象');
   }
-  if (!canTransition(record.status, nextState)) {
+  if (!canTransition(record.status, nextState, {
+    allowLateRecovery: Boolean(options?.allowLateRecovery),
+    reason,
+    record,
+  })) {
     throw new InvalidStateTransitionError(record.status, nextState);
   }
   const now = new Date().toISOString();
@@ -152,6 +230,28 @@ export function saveTaskMeta(tasksDir, record) {
   const metaPath = path.join(tasksDir, `${taskId}.meta.json`);
   writeJsonAtomic(metaPath, record);
   return metaPath;
+}
+
+/**
+ * 在跨进程文件锁保护下原子读-改-写 `.local/tasks/<taskId>.meta.json`，防止 Watchdog / Bridge / MCP 并发覆盖。
+ * @param {string} tasksDir
+ * @param {string} taskId
+ * @param {(currentMeta: object | null) => object | null} mutator
+ * @returns {object | null}
+ */
+export function mutateTaskMetaAtomic(tasksDir, taskId, mutator) {
+  const safeId = assertValidTaskId(taskId);
+  const metaPath = path.join(tasksDir, `${safeId}.meta.json`);
+  const lockPath = path.join(tasksDir, `${safeId}.meta.lock`);
+  return withFileLockSync(lockPath, () => {
+    const current = safeReadJsonFile(metaPath);
+    const next = mutator(current);
+    if (next && typeof next === 'object') {
+      writeJsonAtomic(metaPath, next);
+      return next;
+    }
+    return current;
+  });
 }
 
 function safeReadJsonFile(filePath) {

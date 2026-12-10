@@ -159,13 +159,17 @@ export function computeEffectiveLimit(state, config = {}, nowMs = Date.now()) {
  * @param {number} [nowMs=Date.now()]
  * @param {(pid: number) => boolean} [isAliveFn=isPidAlive]
  */
-export function pruneSchedulerState(state, nowMs = Date.now(), isAliveFn = isPidAlive) {
+export function pruneSchedulerState(state, nowMs = Date.now(), isAliveFn = isPidAlive, preserveTaskId = null) {
   const normalized = normalizeState(state);
   const prunedActiveIds = [];
   const prunedQueueIds = [];
 
   const nextActive = [];
   for (const slot of normalized.activeTasks) {
+    if (preserveTaskId && slot.taskId === preserveTaskId) {
+      nextActive.push(slot);
+      continue;
+    }
     const expired = Number.isFinite(slot.expiresAtMs) && nowMs >= slot.expiresAtMs;
     const deadPid = Number.isInteger(slot.ownerPid) && slot.ownerPid > 0 && !isAliveFn(slot.ownerPid);
     if (expired || deadPid) {
@@ -271,11 +275,17 @@ export function createCrossProcessScheduler(options) {
     }
   }
 
-  function mutateState(mutator) {
+  function mutateState(mutator, mutateOptions = {}) {
     return withFileLockSync(lockPath, () => {
       const nowMs = now();
       const rawState = readStateDisk();
-      const { state: prunedState, prunedActiveIds, prunedQueueIds } = pruneSchedulerState(rawState, nowMs, isAliveFn);
+      const preserveId = mutateOptions?.preserveTaskId || null;
+      const { state: prunedState, prunedActiveIds, prunedQueueIds } = pruneSchedulerState(
+        rawState,
+        nowMs,
+        isAliveFn,
+        preserveId,
+      );
       const changedByPrune = prunedActiveIds.length > 0 || prunedQueueIds.length > 0;
       const cfg = getConfig() || {};
       const result = mutator(prunedState, cfg, nowMs, { prunedActiveIds, prunedQueueIds });
@@ -327,6 +337,14 @@ export function createCrossProcessScheduler(options) {
       nextState: state,
       output: buildStatusPayload(state, cfg, nowMs),
     }));
+  }
+
+  /** 读取未执行自动修剪的原始活跃槽位清单（供 Watchdog 按「先验结果 -> 轨 2 收敛 -> 再释槽」顺序安全回收） */
+  function inspectActiveTasksRaw() {
+    return withFileLockSync(lockPath, () => {
+      const rawState = readStateDisk();
+      return rawState.activeTasks.map((t) => ({ ...t }));
+    });
   }
 
   /**
@@ -493,24 +511,28 @@ export function createCrossProcessScheduler(options) {
         // 心跳文件落盘异常不阻断工具执行
       }
     }
-    return mutateState((state, cfg, lockedNowMs) => {
-      const idx = state.activeTasks.findIndex((t) => t.taskId === safeId);
-      if (idx === -1) {
-        return { persist: false, nextState: state, output: { touched: false, lastActivityMs: nowMs } };
-      }
-      const leaseTtlMs = clampInt(info.leaseTtlMs ?? cfg.leaseTtlMs, DEFAULT_LEASE_TTL_MS, 1000, 7_200_000);
-      const cur = state.activeTasks[idx];
-      state.activeTasks[idx] = {
-        ...cur,
-        lastActivityMs: lockedNowMs,
-        expiresAtMs: Math.max(cur.expiresAtMs, lockedNowMs + leaseTtlMs),
-      };
-      return {
-        persist: true,
-        nextState: state,
-        output: { touched: true, lastActivityMs: lockedNowMs },
-      };
-    });
+    return mutateState(
+      (state, cfg, lockedNowMs) => {
+        const idx = state.activeTasks.findIndex((t) => t.taskId === safeId);
+        if (idx === -1) {
+          return { persist: false, nextState: state, output: { touched: false, lastActivityMs: nowMs } };
+        }
+        const leaseTtlMs = clampInt(info.leaseTtlMs ?? cfg.leaseTtlMs, DEFAULT_LEASE_TTL_MS, 1000, 7_200_000);
+        const cur = state.activeTasks[idx];
+        state.activeTasks[idx] = {
+          ...cur,
+          ...(Number.isInteger(info.ownerPid) && info.ownerPid > 0 ? { ownerPid: info.ownerPid } : {}),
+          lastActivityMs: lockedNowMs,
+          expiresAtMs: Math.max(cur.expiresAtMs, lockedNowMs + leaseTtlMs),
+        };
+        return {
+          persist: true,
+          nextState: state,
+          output: { touched: true, lastActivityMs: lockedNowMs },
+        };
+      },
+      info.renewLease ? { preserveTaskId: safeId } : {},
+    );
   }
 
   /** 触发风控 / CAPTCHA / 限流冷却退避 */
@@ -647,6 +669,7 @@ export function createCrossProcessScheduler(options) {
 
   return {
     getStatus,
+    inspectActiveTasksRaw,
     tryAcquire,
     pollQueue,
     updateTask,

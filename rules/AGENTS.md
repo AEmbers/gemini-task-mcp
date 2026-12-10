@@ -28,10 +28,11 @@
 - **`gemini_ultra_doctor`**：`{}` — 验活 Bridge、隧道、白名单与并发槽。
 - **`gemini_ultra_dispatch`**：
   - 必填：`allowedRoot`（必须在 `allowedRoots` 白名单内，如 `"D:/dev/gemineko-control"`）、`goal`（清晰具体的任务目标与约束）
-  - 常用可选：`mode`（`"read_only"` | `"read_write"`，按需传）、`contextFiles`（`string[]` 建议优先阅读文件）、`acceptanceCriteria`（`string[]` 验收清单）、`async`（`boolean`，长任务建议 `true` 立即返回 `taskId` 避免阻塞）、`waitTimeoutMs`（默认 `900000` 即 15 分钟，Bridge 持续活跃时自动续命至最长 30 分钟）
-- **`gemini_ultra_status`**：`{ taskId?: string, auditLimit?: number }` — 查任务状态与审计日志；若任务卡在网页端权限弹窗/等待输入，返回 `needsHumanAction: true`、`waitingForHuman`（含 `reason` / `toolName` / `url` / `spaceId` / 中文指引）与 `waitingStateAlerts`。
-- **`gemini_ultra_result`**：`{ taskId: string }` — 读取 `.local/tasks/<taskId>.json` 结构化结果。
-- **`gemini_ultra_bridge_control`**：`{ action: "status" | "start" | "stop" | "audit_tail" | "configure_roots" | "add_roots" | "remove_roots", allowedRoots?: string[], merge?: boolean, tunnelUrl?: string, bridgeDisplayName?: string, lines?: number }` — 启停 Bridge（带单实例启动锁）或原子增量更新白名单配置。
+  - 常用可选：`mode`（`"read_only"` | `"read_write"`，按需传）、`contextFiles`（`string[]` 建议优先阅读文件）、`acceptanceCriteria`（`string[]` 验收清单）、`async`（`boolean`，**默认 `true` 推荐**；显式 `false` 受 `90s` 安全窗口保护，超窗自动转为 `running_detached` 后台托管）、`groupId`（`string` 分组标签）、`notifyTarget`（`{ channel: "orca_send" | "file_signal" | "none", fromSessionId?, toSessionId?, taskId?, dispatchId? }`）、`waitTimeoutMs`（后台总等待默认 `900000` 即 15 分钟，Bridge 持续活跃时自动续命至最长 30 分钟）
+- **`gemini_ultra_await`**：`{ taskIds?: string[], groupId?: string, sinceSeq?: number, mode?: "any" | "all", timeoutMs?: number }` — 聚合等待单/多任务终态或人工介入（强制 `timeoutMs <= 90_000` 永不触碰宿主 3 分钟死线），支持 `sinceSeq` 增量游标断线无漏无重续接，返回 `settled`（含完整 `handoff`）、`running`、`nextSeq` 与 `timedOutWindow`；严禁再用手动 `schedule(60s/90s)` 盲等！
+- **`gemini_ultra_status`**：`{ taskId?: string, auditLimit?: number }` — 查任务状态、标准化 `handoff` 与审计日志；若任务卡在网页端权限弹窗/等待输入，返回 `needsHumanAction: true`、`waitingForHuman`（含 `reason` / `toolName` / `url` / `spaceId` / 中文指引）与 `waitingStateAlerts`；若为超时后迟到补录或轨 2 兜底收敛，返回 `recoverySource`、`verifiedByTool` 与二次验收提示。
+- **`gemini_ultra_result`**：`{ taskId: string }` — 读取 `.local/tasks/<taskId>.json` 结构化结果与 `.handoff.json`。
+- **`gemini_ultra_bridge_control`**：`{ action: "status" | "start" | "stop" | "audit_tail" | "configure_roots" | "add_roots" | "remove_roots", allowedRoots?: string[], merge?: boolean, tunnelUrl?: string, tunnelMode?: "auto" | "ssh_keepalive" | "cloudflared", bridgeDisplayName?: string, lines?: number }` — 启停 Bridge（带单实例启动锁，联动 Watchdog 守护）或原子增量更新白名单配置。
 
 ## 4. 网页端权限弹窗/等待输入的只读巡检与人工接管（Issue #8）
 - 任务静默超过 45 秒且结果未落盘时，`waitForTaskResultFile` 会对该任务 `tabTargetId` 页签做**纯只读 DOM 巡检**（每 30 秒复查）；持续高频调用 Bridge 工具的任务有心跳，巡检 0 次、0 开销。
@@ -39,8 +40,9 @@
 - **安全红线**：严禁在 `src/bridge/tools.mjs` 伪造 `readOnlyHint: true` / `destructiveHint: false` 绕过 Google 权限确认；严禁让浏览器脚本自动点击「始终允许 / 允许一次 / 不允许」；巡检绝不 `page.goto`、绝不刷新、绝不关闭其他并发页签，仅通过 `task.handOff()` 移交用户亲自授权。
 - 权限等待属于**用户授权待点而非 Google 风控/CAPTCHA**，只会释放槽位，绝不触发并发上限收缩冷却；真实 CAPTCHA/登录失效仍按原风控逻辑冷却退避。
 
-## 5. 主控强制二次验收（严禁盲信结果）
+## 5. 主控强制二次验收（严禁盲信结果，尤其 `dom_plus_git` 兜底结果）
 - 收到 `.local/tasks/<taskId>.json` 回传的 `completed` 状态后，**严禁直接宣称交付完成**：
+  - 若结果带有 `recoverySource: "dom_plus_git"` 且 `verifiedByTool: false`（`verificationRequired: true`），表明该结论是 Watchdog 在网页停止生成后通过主对话区 DOM 与派单前 `baselineGit` 对比自动兜底收敛，**模型未实际通过 `report_task_result` 证实测试已过**，必须最高警戒地逐项复核！
   1. 主控必须在本地仓库亲自执行 `git status` 与 `git diff` 逐行核对 `modifiedFiles` 实际改动；
   2. 主控必须亲自运行对应构建或测试命令（如 `npm test` / `cargo test` / `pytest`）验证全部通过；
   3. 对只读调研结论，主控须抽检关键文件行号确认无幻觉后再采纳。

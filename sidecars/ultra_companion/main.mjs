@@ -1,13 +1,14 @@
 #!/usr/bin/env node
-import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { loadOrInitConfig, saveConfigPatch, updateAllowedRootsAtomic } from '../../src/bridge/config.mjs';
+import { clearProcessInfoCache, launchDetachedProcess, verifyProcessIdentity } from '../../src/bridge/detached-launch.mjs';
 import { isPidAlive, withFileLock } from '../../src/bridge/lock.mjs';
-import { createCrossProcessScheduler } from '../../src/bridge/scheduler.mjs';
+import { computeLocalDirFingerprint, createCrossProcessScheduler } from '../../src/bridge/scheduler.mjs';
 import { isLocalDirectRequest } from '../../src/bridge/server.mjs';
+import { ensureWatchdogRunning, stopWatchdog } from '../../src/watchdog/daemon.mjs';
 import { renderCompanionHtml } from './ui.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -90,7 +91,6 @@ export async function createCompanionSidecarServer(options = {}) {
   const listenPort = Number.isInteger(options.port) ? options.port : DEFAULT_SIDE_PORT;
 
   let managedBridgeChild = null;
-  let managedBridgeLogFd = null;
   let lifecycleMutex = Promise.resolve();
 
   function loadCfg() {
@@ -104,29 +104,20 @@ export async function createCompanionSidecarServer(options = {}) {
   }
 
   async function probeBridge(timeoutMs = 1500) {
-    const { config } = loadCfg();
+    const { config, paths } = loadCfg();
+    const expectedFingerprint = computeLocalDirFingerprint(paths.localDir);
     const { host, port } = resolveBridgeTarget(config);
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
       const res = await fetch(`http://${host}:${port}/health`, { signal: controller.signal });
       const data = await res.json();
-      return { running: res.ok && Boolean(data?.ok), host, port, data };
+      const fpMatched = !data?.localDirFingerprint || data.localDirFingerprint === expectedFingerprint;
+      return { running: res.ok && Boolean(data?.ok) && fpMatched, host, port, data };
     } catch {
       return { running: false, host, port };
     } finally {
       clearTimeout(timer);
-    }
-  }
-
-  function cleanupManagedLogFd() {
-    if (managedBridgeLogFd !== null) {
-      try {
-        fs.closeSync(managedBridgeLogFd);
-      } catch {
-        // 忽略关闭日志描述符异常
-      }
-      managedBridgeLogFd = null;
     }
   }
 
@@ -147,6 +138,7 @@ export async function createCompanionSidecarServer(options = {}) {
     }
 
     const { config, paths } = loadCfg();
+    const expectedFingerprint = computeLocalDirFingerprint(paths.localDir);
     return await withFileLock(
       paths.bridgeStartLockPath,
       async () => {
@@ -159,7 +151,12 @@ export async function createCompanionSidecarServer(options = {}) {
           try {
             const pidData = JSON.parse(fs.readFileSync(paths.pidPath, 'utf8'));
             const existingPid = Number(pidData?.pid);
-            if (isPidAlive(existingPid) && existingPid !== process.pid) {
+            const fpOk = !pidData?.localDirFingerprint || pidData.localDirFingerprint === expectedFingerprint;
+            const identity = fpOk && isPidAlive(existingPid) && existingPid !== process.pid
+              ? verifyProcessIdentity(existingPid, { commandLinePattern: /server\.mjs/i }, { bypassCache: true })
+              : { alive: false, matched: false };
+
+            if (identity.alive && identity.matched !== false) {
               const waitDeadline = Date.now() + 2500;
               while (Date.now() < waitDeadline) {
                 const h = await probeBridge(600);
@@ -181,39 +178,56 @@ export async function createCompanionSidecarServer(options = {}) {
         }
 
         fs.mkdirSync(paths.localDir, { recursive: true });
-        cleanupManagedLogFd();
-        managedBridgeLogFd = fs.openSync(paths.bridgeLogPath, 'a');
+        try {
+          fs.rmSync(paths.bridgeStopIntentPath, { force: true });
+        } catch {
+          // 忽略停机标记清理
+        }
 
-        const child = spawn(process.execPath, [bridgeEntry], {
+        const launched = launchDetachedProcess({
+          command: process.execPath,
+          args: [bridgeEntry],
           cwd: projectRoot,
-          env: { ...process.env },
-          windowsHide: true,
-          stdio: ['ignore', managedBridgeLogFd, managedBridgeLogFd],
+          logPath: paths.bridgeLogPath,
+          env: {
+            ...process.env,
+            GEMINI_ULTRA_LOCAL_DIR: paths.localDir,
+            GEMINI_ULTRA_CONFIG_PATH: paths.configPath,
+          },
         });
 
-        managedBridgeChild = child;
         let spawnError = null;
-        child.once('error', (err) => {
-          spawnError = err;
-        });
-        child.once('exit', () => {
-          if (managedBridgeChild === child) {
-            managedBridgeChild = null;
-          }
-          cleanupManagedLogFd();
-        });
+        if (launched.child) {
+          managedBridgeChild = launched.child;
+          launched.child.once('error', (err) => {
+            spawnError = err;
+          });
+          launched.child.once('exit', () => {
+            if (managedBridgeChild === launched.child) {
+              managedBridgeChild = null;
+            }
+          });
+        } else {
+          managedBridgeChild = null;
+        }
 
         const deadline = Date.now() + 6000;
         while (Date.now() < deadline) {
           if (spawnError) {
             throw spawnError;
           }
-          if (!managedBridgeChild && child.exitCode !== null) {
-            throw new Error(`Bridge 进程意外退出 (exitCode=${child.exitCode})`);
+          if (launched.child && !managedBridgeChild && launched.child.exitCode !== null) {
+            throw new Error(`Bridge 进程意外退出 (exitCode=${launched.child.exitCode})`);
           }
           const health = await probeBridge(800);
           if (health.running) {
-            return { running: true, pid: child.pid, host: health.host, port: health.port };
+            return {
+              running: true,
+              pid: launched.pid,
+              launchMethod: launched.launchMethod,
+              host: health.host,
+              port: health.port,
+            };
           }
           await sleep(150);
         }
@@ -226,6 +240,17 @@ export async function createCompanionSidecarServer(options = {}) {
 
   async function stopBridgeInternal() {
     const { paths } = loadCfg();
+    try {
+      fs.mkdirSync(paths.localDir, { recursive: true });
+      fs.writeFileSync(paths.bridgeStopIntentPath, new Date().toISOString(), 'utf8');
+    } catch {
+      // 忽略停机标记写入异常
+    }
+    try {
+      stopWatchdog(paths);
+    } catch {
+      // 忽略 Watchdog 停止异常
+    }
 
     if (managedBridgeChild && !managedBridgeChild.killed) {
       const child = managedBridgeChild;
@@ -253,10 +278,14 @@ export async function createCompanionSidecarServer(options = {}) {
         const pidInfo = JSON.parse(fs.readFileSync(paths.pidPath, 'utf8'));
         const pid = Number(pidInfo?.pid);
         if (Number.isInteger(pid) && pid > 0 && pid !== process.pid) {
-          try {
-            process.kill(pid, 'SIGTERM');
-          } catch {
-            // 进程可能已退出
+          const identity = verifyProcessIdentity(pid, { commandLinePattern: /server\.mjs/i }, { bypassCache: true });
+          if (identity.matched !== false) {
+            try {
+              process.kill(pid, 'SIGTERM');
+            } catch {
+              // 进程可能已退出
+            }
+            clearProcessInfoCache(pid);
           }
         }
       } catch {
@@ -528,10 +557,18 @@ export async function createCompanionSidecarServer(options = {}) {
   const actualPort = typeof addr === 'object' && addr ? addr.port : listenPort;
 
   if (options.autoStartBridge !== false) {
-    // 后台探测并按需启动 Bridge（不阻塞 Sidecar 首帧 Web UI 响应）
+    // 后台探测并按需启动 Bridge 与 Watchdog（不阻塞 Sidecar 首帧 Web UI 响应）
     void runBridgeAction('start').catch((err) => {
       process.stderr.write(`[ultra_companion] 自动拉起 Bridge 失败: ${err.message}\n`);
     });
+    if (options.autoStartWatchdog !== false && process.env.GEMINI_ULTRA_DISABLE_WATCHDOG !== '1') {
+      try {
+        const { paths } = loadCfg();
+        ensureWatchdogRunning(paths, { projectRoot, configPath, waitReadyMs: 0 });
+      } catch {
+        // 忽略 Watchdog 启动异常
+      }
+    }
   }
 
   return {
@@ -541,7 +578,7 @@ export async function createCompanionSidecarServer(options = {}) {
     origin: `http://${listenHost}:${actualPort}`,
     probeBridge,
     runBridgeAction,
-    async close({ stopManagedBridge = true } = {}) {
+    async close({ stopManagedBridge = false } = {}) {
       if (stopManagedBridge && managedBridgeChild) {
         await stopBridgeInternal();
       }
@@ -555,7 +592,8 @@ async function main() {
   process.stderr.write(`[ultra_companion] Sidecar listening on ${srv.origin} (pid=${process.pid})\n`);
 
   const shutdown = async () => {
-    await srv.close({ stopManagedBridge: true });
+    // Sidecar 随 IDE 重载/关闭时绝不连带杀死后台 detached 的 Bridge 与 Watchdog
+    await srv.close({ stopManagedBridge: false });
     process.exit(0);
   };
 

@@ -16,25 +16,30 @@ description: 将 Google AI Ultra 20x 网页端额度封装为受控外部子代�
 
 ## 一、核心 MCP 工具速查
 
-- `gemini_ultra_doctor`：一键自检 Node.js 版本、本地 Bridge `/health`、`cloudflared` / `tunnelUrl` 连通性、`allowedRoots` 白名单及 `ego-browser.exe`。
+- `gemini_ultra_doctor`：一键自检 Node.js 版本、本地 Bridge `/health`、**Watchdog 独立守护进程状态**、**双模公网隧道**（自动识别 `.local/tunnel-keepalive.ps1` SSH 反向隧道与 `cloudflared` / 熔断状态）、`allowedRoots` 白名单及 `ego-browser.exe`。
 - `gemini_ultra_bridge_control`：
-  - `action: "start" | "stop" | "status"`：启停（带跨进程单实例启动锁，防并发抢占端口 `37820`）与查询后台 Bridge 服务；
-  - `action: "add_roots" | "remove_roots" | "configure_roots"`：在跨进程文件锁保护下原子增量追加/移除或配置 `allowedRoots`（`configure_roots` 支持 `merge: true`）、公网 `tunnelUrl` 与 `bridgeDisplayName`；
+  - `action: "start" | "stop" | "status"`：启停（带跨进程单实例启动锁，联动 Watchdog 守护进程与 `.local/bridge-stop.intent` 安全停机门禁）与查询后台 Bridge 服务；
+  - `action: "add_roots" | "remove_roots" | "configure_roots"`：在跨进程文件锁保护下原子增量追加/移除或配置 `allowedRoots`（`configure_roots` 支持 `merge: true`）、公网 `tunnelUrl`、`tunnelMode`（`auto | ssh_keepalive | cloudflared`）与 `bridgeDisplayName`；
   - `action: "audit_tail"`：查看 `.local/audit.jsonl` 最近操作与安全拦截审计轨迹。
-- `gemini_ultra_dispatch`：创建唯一 `taskId`、向跨进程弹性并发调度器申请槽位（默认 `maxConcurrency = 5`、健康期动态扩至最高 `9`，超限自动 FIFO 排队，支持风控退避冷却与僵尸槽回收），经 `ego-browser` 在独立标签页投递任务（支持 `async: true` 后台监听落盘或 `dryRun: true` 协议预演；默认 `waitTimeoutMs` 为 `900000` 即 15 分钟，按 `taskId` 独立心跳活跃续命最长 30 分钟）。
-- `gemini_ultra_status` / `gemini_ultra_result`：查询任务生命周期与最终落盘结果；若任务卡在网页端权限弹窗/等待输入，`status` 会返回 `needsHumanAction: true`、`waitingForHuman`（`reason` / `toolName` / 中文授权指引）与 `waitingStateAlerts`。
+- `gemini_ultra_dispatch`：创建唯一 `taskId`（并采集 `baselineGit` 基线快照）、向跨进程弹性并发调度器申请槽位（默认 `maxConcurrency = 5`、健康期动态扩至最高 `9`，超限自动 FIFO 排队），经 `ego-browser` 在独立标签页投递任务。**默认 `async: true` 配合 `gemini_ultra_await` 使用**；若显式传 `async: false`，内部同步等待受 `90s` 安全窗口保护，超窗优雅转交后台 Watchdog 托管并返回 `status: "running_detached"`。支持传入 `groupId` 与可选主动唤醒 `notifyTarget`（`{ channel: "orca_send" | "file_signal" | "none", fromSessionId, toSessionId, taskId, dispatchId }`）。
+- `gemini_ultra_await`：聚合阻塞等待一个或多个 `taskId` / `groupId` 的终态或人工介入状态，支持 `sinceSeq` 单调事件游标断线无漏无重续接、`mode: "any" | "all"`，以及强制硬上限 `timeoutMs <= 90_000`（永不触碰宿主 3 分钟死线）。
+- `gemini_ultra_status` / `gemini_ultra_result`：查询任务生命周期、标准化 `handoff` 与落盘结果（含超时后 `late_bridge_reported` 迟到补录与 Watchdog 轨 2 `dom_plus_git` 自动收敛结果；注意 `verifiedByTool: false` 时务必人工执行 `git diff` 与本地测试二次验收）。
 
 ---
 
-## 一·补、网页端 MCP 权限弹窗/等待输入只读检测（Issue #8）
+## 一·补、Watchdog 独立守护、三轨结果收敛与主动唤醒机制
 
-当 Gemini 首次调用尚未授权的 MCP 工具（如 `Write File`）时，网页端会弹出 `要允许 Gemini 使用“Write File”吗？`（`始终允许` / `允许一次` / `不允许`）权限确认框。插件会：
-
-1. 任务静默超过 45 秒且结果未落盘时，对目标 `tabTargetId` 页签执行**纯只读 DOM 巡检**（每 30 秒复查；持续高频调用 Bridge 工具的任务有独立心跳，巡检 0 次、0 开销）；
-2. 命中 `MCP_TOOL_PERMISSION_REQUIRED` / `WEB_WAITING_FOR_USER_INPUT` 后立即转 `needs_human_action`、释放并发槽位，并调用 `task.handOff()` 呼出 Ego 窗口交由用户点击「始终允许」或前往「查看权限」；
-3. 在 Bridge Companion 面板顶部与 `gemini_ultra_status` 中高亮显示卡住的任务 `taskId` 与 `toolName`。
-
-**硬性安全边界**：巡检绝不 `page.goto`、绝不刷新、绝不自动点击任何授权按钮，也不伪造 `readOnlyHint` / `destructiveHint` 绕过权限确认；`task.finish({ keep })` 严格保留全部活跃并发页签。权限等待属于用户授权待点而非 Google 风控，只释放槽位、绝不触发并发上限收缩冷却。
+1. **独立 Watchdog 与双模隧道自愈（`src/watchdog/daemon.mjs`）**：
+   - 任意 `gemini_ultra_*` 工具、Bridge 或 Sidecar 均按需以 `detached: true` + `unref()` 懒启动单实例 Watchdog（`.local/watchdog.pid` / `.local/watchdog.lock`），彻底脱离短命 Stdio MCP 进程生命周期。
+   - 每 `5s` 探测本地 Bridge、每 `15s` 探测公网隧道（双模自动识别 `.local/tunnel-keepalive.ps1` 与 `cloudflared`）；公网连续 2 次失败按 `1s -> 2s -> 5s -> 15s -> 30s` 退避重启，5 分钟内失败 `>= 4` 次写入 `tunnel_degraded` 熔断新派单。
+2. **三轨结果收敛引擎**：
+   - **轨 1**：超时/孤儿判死后的迟到 `report_task_result` 可合法迁徙 `failed -> completed`（`late_bridge_reported`）并支持幂等判重，绝不覆盖 `cancelled`。
+   - **轨 2（`dom_plus_git` 二次验收红线）**：任务静默 45s 后执行只读 DOM 巡检（强制 `task.adopt()` 并排除侧边栏干扰）；命中 `RESPONSE_FINISHED` 且双次正文哈希稳定满 15s 仍无 `.json` 时自动以 `status: "completed"`, `recoverySource: "dom_plus_git"`, `verifiedByTool: false`, `verificationRequired: true` 收敛并附相对 `baselineGit` 的增量变更；命中 `WEB_CONNECTION_FAILED` 横幅则立即提前速败。
+   - **轨 3**：Watchdog/Bridge 启动即执行 `startupReconcile` 修复状态撕裂并按「先验结果 -> 再轨 2 收敛 -> 最后释槽」清理僵尸槽位。
+3. **网页端 MCP 权限弹窗/等待输入只读检测（Issue #8）**：
+   - 命中 `MCP_TOOL_PERMISSION_REQUIRED` / `WEB_WAITING_FOR_USER_INPUT` 后立即转 `needs_human_action`、释放并发槽位（不触发风控冷却），并调用 `task.handOff()` 呼出 Ego 窗口交由用户点击「始终允许」或前往「查看权限」；巡检绝不 `page.goto`、绝不刷新、绝不自动点击任何授权按钮。
+4. **`notifyTarget` 主动唤醒与脱敏**：
+   - 传入 `notifyTarget`（如 `{ channel: "orca_send", fromSessionId, toSessionId, taskId, dispatchId }`）时，Watchdog 仅在终态/人工介入/隧道熔断关键跃迁时触发通知，强制带持久化幂等锁、`[source=gemini-task-watchdog][no-reply]` 防环标记、3s 同目标合批及 `redactSecrets` 凭据脱敏。
 
 ---
 
