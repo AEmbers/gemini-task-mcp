@@ -46,7 +46,7 @@ const DEFAULT_PROJECT_ROOT = path.resolve(__dirname, '../..');
 const BRIDGE_ENTRY = path.join(DEFAULT_PROJECT_ROOT, 'src', 'bridge', 'server.mjs');
 const WATCHDOG_ENTRY = __filename;
 
-export const WATCHDOG_VERSION = '0.2.0';
+export const WATCHDOG_VERSION = '0.3.0';
 export const DEFAULT_LOCAL_PROBE_INTERVAL_MS = 5000;
 export const DEFAULT_REMOTE_PROBE_INTERVAL_MS = 15_000;
 export const DEFAULT_TASK_SCAN_INTERVAL_MS = 3000;

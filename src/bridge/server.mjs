@@ -24,7 +24,7 @@ import { isRecoverableFailedRecord, mutateTaskMetaAtomic, TASK_STATES, TERMINAL_
 import { ensureWatchdogRunning } from '../watchdog/daemon.mjs';
 
 const SERVER_NAME = 'gemini-ultra-worker-bridge';
-const SERVER_VERSION = '0.2.0';
+const SERVER_VERSION = '0.3.0';
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
 const CORS_HEADERS = Object.freeze({
   'access-control-allow-origin': '*',

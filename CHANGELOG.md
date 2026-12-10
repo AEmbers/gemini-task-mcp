@@ -1,6 +1,27 @@
 # 更新日志 (CHANGELOG)
 
-## Unreleased
+## [0.3.0] - 2026-12-10
+
+### 根治 Windows Job Object 连坐静默强杀 Bridge / Watchdog / 隧道
+- **统一脱离 Job Object 拉起模块（`src/bridge/detached-launch.mjs`）**：在 Windows 平台拉起 Bridge、Watchdog、`tunnel-keepalive.ps1` 与 `cloudflared` 时，统一通过 `Win32_Process.Create`（WMI / CIM + UTF-16LE Base64 `-EncodedCommand` + `Win32_ProcessStartup` 隐藏窗口并安全继承环境变量）由系统 `WmiPrvSE.exe` 生成目标进程，100% 彻底脱离终端、Worker、Sidecar 或短命 Stdio MCP 进程的 Windows Job Object（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`）；非 Windows 平台或 WMI 创建失败时自动优雅降级为 `spawn_detached`。全面收口 `src/mcp/server.mjs`、`src/watchdog/daemon.mjs`、`src/bridge/tunnel.mjs`、`src/bridge/server.mjs`、`sidecars/ultra_companion/main.mjs` 与 `scripts/install-local.ps1`。
+- **常驻进程直接写入脱敏滚动日志（`src/bridge/security.mjs`、`src/bridge/server.mjs`、`src/watchdog/daemon.mjs`）**：新增 `appendSanitizedLog`（`redactSecrets` 凭据脱敏 + 单行长度上限 + 字节阈值原子滚动裁剪），Bridge 与 Watchdog 启动、探活、自愈、轨 2 收敛、熔断与异常信号均在自身进程内同步直写 `.local/bridge.log` 与 `.local/watchdog.log`，不再依赖父进程 stdio 重定向。
+- **防 Windows PID 复用误判加固**：Bridge 校验 `/health` + `localDirFingerprint` + 进程命令行身份；Watchdog 校验 `.local/watchdog-state.json` 心跳新鲜度 + `localDirFingerprint` + `daemon.mjs` 进程特征；隧道校验 `tunnel-keepalive` / `cloudflared` 命令行匹配与公网 `/health` 状态，杜绝 PID 复用导致误判存活或误杀无关进程。
+- **测试验证**：新增 `tests/detached-launch.props.test.mjs`（4 组确定性种子 PRNG 属性测试覆盖命令行可逆/零注入、WMI/回退拉起、脱敏滚动日志有界性及防 PID 复用），`v0.3.0` 全量 15 个套件 70 项测试 100% 通过。
+
+### Phase 1~3 高可靠兜底、Watchdog 双模自愈与无缝交接升级
+- **Phase 1 紧急止血与进程保活**：
+  - **迟到结果补录与幂等判重（`src/bridge/tools.mjs`、`src/dispatcher/protocol.mjs`）**：允许因超时/孤儿判死（`wait_timeout` / `async_wait_timeout` / `orphan_*`）的 `failed` 状态合法迁徙至 `completed`（`late_bridge_reported`），严格禁止覆盖人工明确的 `cancelled` 等终态；`report_task_result` 支持原子幂等判重（`alreadySaved: true, idempotent: true`）。
+  - **巡检句柄修复与主对话区精确提取（`src/dispatcher/ego-driver.mjs`）**：修复 `buildEgoProbeWaitingScript` 未调用 `task.adopt(matched.page)` 导致的 64.7% 巡检崩溃，并显式排除 `nav, aside, [role="navigation"]` 锁定 `<main>` 最后一条模型回答正文；扩展 `classifyGeminiTabWaitingState` 精确识别 `RESPONSE_FINISHED` 与 `WEB_CONNECTION_FAILED` 提前速败。
+  - **Bridge / Sidecar 保活与 HTTP 加固（`src/bridge/server.mjs`、`sidecars/ultra_companion/main.mjs`）**：Sidecar 拉起 Bridge 改为 `detached: true` + `unref()` 且重载/关闭时不杀死后台 Bridge；Bridge 注册顶层 `uncaughtException`、`unhandledRejection`、`server.on('error')` 与 `SIGINT`/`SIGTERM` 脱敏审计日志，并显式配置 `keepAliveTimeout = 65_000`、`headersTimeout = 70_000`、`requestTimeout = 300_000`。
+- **Phase 2 独立常驻 Watchdog、双模隧道自愈与三轨收敛**：
+  - **独立单实例守护器（`src/watchdog/daemon.mjs`）**：基于 `.local/watchdog.lock` + `.local/watchdog.pid` 按需懒启动，脱离短命 Stdio MCP 进程与 Bridge 双端互保；提供 `startupReconcile`（轨 3）与「先核验结果 -> 再轨 2 收敛 -> 最后释放 `scheduler-state.json` 槽位」僵尸清理序不变量，禁止误杀仍在生成或心跳活跃的槽位。
+  - **双模隧道统一保活（`src/bridge/tunnel.mjs`、`src/bridge/config.mjs`）**：支持 `tunnelMode: 'auto' | 'ssh_keepalive' | 'cloudflared'`，统一监管 `.local/tunnel-keepalive.ps1` 与 `cloudflared`；引入 `1s -> 2s -> 5s -> 15s -> 30s` 指数退避重启及 5 分钟 `>= 4` 次失败熔断（`tunnel_degraded`），并同步升级 `gemini_ultra_doctor` 输出。
+  - **轨 2 DOM+Git 基线兜底（`src/dispatcher/events.mjs`）**：派单前采集 `baselineGit` 快照，在 `RESPONSE_FINISHED` 双次正文哈希稳定且满 15s 宽限期仍无 `.json` 时自动收敛为 `status: "completed"`（显式标注 `recoverySource: "dom_plus_git"`、`verifiedByTool: false`、`verificationRequired: true` 与增量 `modifiedFiles` / `gitDiffStat`）。
+- **Phase 3 无缝交接与按需主动唤醒**：
+  - **单调事件流与标准交接契约（`src/dispatcher/events.mjs`）**：落盘 `.local/events.jsonl`（单调 `seq`）与 `.local/tasks/<taskId>.handoff.json`，支持跨会话/断线无缝 `reattach`。
+  - **多任务聚合等待与 90s 同步保护（`src/mcp/server.mjs`）**：新增 `gemini_ultra_await`（支持 `taskIds` / `groupId` / `sinceSeq` / `mode: 'any'|'all'`，强制硬上限 `<= 90_000ms`）；`gemini_ultra_dispatch` 默认 `async: true`，显式 `async: false` 达 90s 安全窗口时优雅转交后台 Watchdog 返回 `running_detached`。
+  - **按需主动推送唤醒（`src/watchdog/notify.mjs`）**：支持 `notifyTarget`（`orca_send` / `file_signal` / `none`），严格落实持久化幂等锁、防环标记 `[source=gemini-task-watchdog][no-reply]`、3s 同目标合批节流与 `redactSecrets` 严格脱敏。
+- **测试验证**：新增 5 套确定性种子 PRNG 属性测试（`protocol-recovery.props`、`recovery-convergence.props`、`watchdog-healing.props`、`await-reattach.props`、`notify-safety.props`），全量 14 个套件 66 项测试 100% 通过。
 
 ### 网页端 MCP 权限弹窗/等待输入只读检测与人工接管提醒 (#8)
 - **只读等待状态检测器（`src/dispatcher/ego-driver.mjs`）**：新增纯函数 `classifyGeminiTabWaitingState(snapshot)`，精准识别中英文 MCP 工具权限确认弹窗（`要允许 Gemini 使用“Write File”吗？` / `选择允许 Gemini 在此应用上执行操作` / `始终允许` / `允许一次` / `Always allow` / `Allow once`）、纯等待用户输入（`正在等待你输入` / `Waiting for your input`）、登录失效与 CAPTCHA，并提取 `toolName`；严格防误判——仅正文提到工具名但无真实权限按钮时恒返回 `waiting: false`。
