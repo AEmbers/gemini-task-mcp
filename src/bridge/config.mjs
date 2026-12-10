@@ -39,12 +39,21 @@ export function normalizeToolPolicies(rawPolicies) {
 /** 并发调度硬上限（全局硬封顶 9） */
 export const HARD_MAX_CONCURRENCY = 9;
 
+/** 允许的隧道模式 */
+export const VALID_TUNNEL_MODES = Object.freeze(['auto', 'ssh_keepalive', 'cloudflared']);
+
+/** 规范化隧道模式 */
+export function normalizeTunnelMode(rawMode) {
+  return VALID_TUNNEL_MODES.includes(rawMode) ? rawMode : 'auto';
+}
+
 /** 默认 Bridge 配置常量 */
 export const DEFAULT_BRIDGE_CONFIG = Object.freeze({
   host: '127.0.0.1',
   port: 37820,
   allowedRoots: [],
   tunnelUrl: '',
+  tunnelMode: 'auto',
   bridgeDisplayName: 'Gemini Task',
   extraBlockedPatterns: [],
   oauthClients: [],
@@ -127,6 +136,19 @@ export function resolveLocalPaths(projectRoot = DEFAULT_PROJECT_ROOT) {
     schedulerLockPath: path.join(localDir, 'scheduler.lock'),
     bridgeStartLockPath: path.join(localDir, 'bridge-start.lock'),
     egoDeliveryLockPath: path.join(localDir, 'ego-delivery.lock'),
+    eventsLogPath: path.join(localDir, 'events.jsonl'),
+    eventsLockPath: path.join(localDir, 'events.lock'),
+    watchdogPidPath: path.join(localDir, 'watchdog.pid'),
+    watchdogLockPath: path.join(localDir, 'watchdog.lock'),
+    watchdogStartLockPath: path.join(localDir, 'watchdog-start.lock'),
+    watchdogLogPath: path.join(localDir, 'watchdog.log'),
+    watchdogStatePath: path.join(localDir, 'watchdog-state.json'),
+    tunnelPidPath: path.join(localDir, 'tunnel.pid'),
+    tunnelLogPath: path.join(localDir, 'tunnel.log'),
+    tunnelKeepalivePath: path.join(localDir, 'tunnel-keepalive.ps1'),
+    inboxDir: path.join(localDir, 'inbox'),
+    notifyLockPath: path.join(localDir, 'notify.lock'),
+    bridgeStopIntentPath: path.join(localDir, 'bridge-stop.intent'),
   };
 }
 
@@ -255,6 +277,7 @@ function normalizeDiskConfig(diskConfig) {
       ? dedupeResolvedRoots(diskConfig.allowedRoots)
       : [...DEFAULT_BRIDGE_CONFIG.allowedRoots],
     tunnelUrl: typeof diskConfig.tunnelUrl === 'string' ? diskConfig.tunnelUrl.trim() : '',
+    tunnelMode: normalizeTunnelMode(diskConfig.tunnelMode),
     bridgeDisplayName: typeof diskConfig.bridgeDisplayName === 'string' && diskConfig.bridgeDisplayName.trim()
       ? diskConfig.bridgeDisplayName.trim()
       : DEFAULT_BRIDGE_CONFIG.bridgeDisplayName,
@@ -385,6 +408,9 @@ function applyEnvOverrides(diskConfig) {
     tunnelUrl: process.env.GEMINI_ULTRA_TUNNEL_URL !== undefined
       ? process.env.GEMINI_ULTRA_TUNNEL_URL.trim()
       : diskConfig.tunnelUrl,
+    tunnelMode: process.env.GEMINI_ULTRA_TUNNEL_MODE
+      ? normalizeTunnelMode(process.env.GEMINI_ULTRA_TUNNEL_MODE.trim())
+      : normalizeTunnelMode(diskConfig.tunnelMode),
     bridgeDisplayName: process.env.GEMINI_ULTRA_BRIDGE_NAME?.trim() || diskConfig.bridgeDisplayName,
     maxConcurrency,
     maxDynamicConcurrency,
@@ -454,6 +480,9 @@ export function saveConfigPatch(patch, options = {}) {
         ? dedupeResolvedRoots(patch.allowedRoots)
         : diskConfig.allowedRoots,
       tunnelUrl: typeof patch.tunnelUrl === 'string' ? patch.tunnelUrl.trim() : diskConfig.tunnelUrl,
+      tunnelMode: patch.tunnelMode !== undefined
+        ? normalizeTunnelMode(patch.tunnelMode)
+        : normalizeTunnelMode(diskConfig.tunnelMode),
       bridgeDisplayName: typeof patch.bridgeDisplayName === 'string' && patch.bridgeDisplayName.trim()
         ? patch.bridgeDisplayName.trim()
         : diskConfig.bridgeDisplayName,

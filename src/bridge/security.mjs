@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -326,4 +327,212 @@ export function assertSafeCommand(command, extraBlockedPatterns = []) {
   }
 
   return command;
+}
+
+const SECRET_ENV_LINE_RE = /^([ \t]*(?:export\s+)?[A-Z0-9_]*(?:TOKEN|SECRET|KEY|PASSWORD|PASSWD|COOKIE|AUTH|CREDENTIAL)[A-Z0-9_]*[ \t]*=[ \t]*)(.+)$/gim;
+const BEARER_RE = /\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi;
+const KV_SECRET_RE = /\b(token|access_token|refresh_token|client_secret|api_key|apikey|password|passwd|secret|cookie|set-cookie)\s*([=:])\s*(?:"([^"\r\n]{4,})"|'([^'\r\n]{4,})'|([^\s,;'"`]{4,}))/gi;
+const JSON_SECRET_RE = /("(?:token|access_token|refresh_token|client_secret|api_key|apiKey|password|secret|cookie|authorization)"\s*:\s*")([^"\r\n]{4,})(")/gi;
+const PEM_KEY_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g;
+const KNOWN_TOKEN_PREFIX_RE = /\b(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{12,}|AIza[0-9A-Za-z_-]{20,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})/g;
+
+/**
+ * 对文本中的敏感凭据（Bearer Token、Cookie、`.env` 键值对、私钥块、已知密钥）进行严格脱敏。
+ * @param {unknown} input
+ * @param {string[]} [knownSecrets=[]]
+ * @returns {string}
+ */
+export function redactSecrets(input, knownSecrets = []) {
+  if (input === undefined || input === null) return '';
+  let text = typeof input === 'string' ? input : JSON.stringify(input);
+  if (!text) return '';
+
+  if (Array.isArray(knownSecrets)) {
+    for (const secret of knownSecrets) {
+      if (typeof secret === 'string' && secret.trim().length >= 6) {
+        const trimmed = secret.trim();
+        if (text.includes(trimmed)) {
+          text = text.split(trimmed).join('[REDACTED]');
+        }
+      }
+    }
+  }
+
+  text = text.replace(PEM_KEY_RE, '[REDACTED_PRIVATE_KEY]');
+  text = text.replace(BEARER_RE, '$1[REDACTED]');
+  text = text.replace(JSON_SECRET_RE, '$1[REDACTED]$3');
+  text = text.replace(KV_SECRET_RE, '$1$2[REDACTED]');
+  text = text.replace(SECRET_ENV_LINE_RE, '$1[REDACTED]');
+  text = text.replace(KNOWN_TOKEN_PREFIX_RE, '[REDACTED_TOKEN]');
+  return text;
+}
+
+/**
+ * 递归对任意结构化载荷执行凭据脱敏，返回全新对象。
+ * @template T
+ * @param {T} value
+ * @param {string[]} [knownSecrets=[]]
+ * @returns {T}
+ */
+export function redactPayload(value, knownSecrets = []) {
+  if (typeof value === 'string') {
+    return /** @type {T} */ (redactSecrets(value, knownSecrets));
+  }
+  if (Array.isArray(value)) {
+    return /** @type {T} */ (value.map((item) => redactPayload(item, knownSecrets)));
+  }
+  if (value && typeof value === 'object') {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (/^(?:token|access_token|refresh_token|client_secret|api_key|apiKey|password|secret|cookie|authorization)$/i.test(k) && typeof v === 'string' && v.length > 0) {
+        out[k] = '[REDACTED]';
+      } else {
+        out[k] = redactPayload(v, knownSecrets);
+      }
+    }
+    return /** @type {T} */ (out);
+  }
+  return value;
+}
+
+const DEFAULT_LOG_MAX_BYTES = 2 * 1024 * 1024;
+const DEFAULT_LOG_MAX_LINE_CHARS = 4096;
+
+/**
+ * 将 UTF-8 字符串按最大字节数安全截断，保证不会切碎多字节 UTF-8 字符。
+ * @param {Buffer} buf
+ * @param {number} maxBytes
+ * @returns {Buffer}
+ */
+function sliceBufferUtf8Safe(buf, maxBytes) {
+  if (buf.length <= maxBytes) return buf;
+  if (maxBytes <= 0) return Buffer.alloc(0);
+  let end = maxBytes;
+  // 若截断点处于 UTF-8 续字节 (10xxxxxx) 上，向前回退至多字节起始位置之前
+  while (end > 0 && (buf[end] & 0xc0) === 0x80) {
+    end -= 1;
+  }
+  return buf.subarray(0, end);
+}
+
+/**
+ * 常驻进程自身直接写入脱敏日志文件（单行归一化 + 单行长度上限 + 按字节阈值滚动裁剪）。
+ * 绝不依赖父进程重定向的 stdout/stderr 句柄，兼容 Windows `Win32_Process.Create` 零 stdio 启动。
+ *
+ * @param {string} logPath
+ * @param {{
+ *   level?: string,
+ *   message?: unknown,
+ *   knownSecrets?: string[],
+ *   maxBytes?: number,
+ *   keepBytes?: number,
+ *   maxLineChars?: number,
+ *   nowMs?: number,
+ * }} [options]
+ * @returns {{ written: boolean, rotated: boolean, size: number }}
+ */
+export function appendSanitizedLog(logPath, options = {}) {
+  if (typeof logPath !== 'string' || !logPath.trim()) {
+    return { written: false, rotated: false, size: 0 };
+  }
+
+  const level = String(options.level || 'INFO').trim().toUpperCase() || 'INFO';
+  const knownSecrets = Array.isArray(options.knownSecrets) ? options.knownSecrets : [];
+  const maxBytes = Number.isFinite(options.maxBytes) && options.maxBytes > 0
+    ? Math.floor(options.maxBytes)
+    : DEFAULT_LOG_MAX_BYTES;
+  const keepBytesRaw = Number.isFinite(options.keepBytes) && options.keepBytes >= 0
+    ? Math.floor(options.keepBytes)
+    : Math.max(256, Math.floor(maxBytes / 2));
+  const keepBytes = Math.min(keepBytesRaw, maxBytes);
+  const maxLineChars = Number.isFinite(options.maxLineChars) && options.maxLineChars > 0
+    ? Math.floor(options.maxLineChars)
+    : DEFAULT_LOG_MAX_LINE_CHARS;
+  const nowMs = Number.isFinite(options.nowMs) ? options.nowMs : Date.now();
+
+  const rawText = typeof options.message === 'string'
+    ? options.message
+    : (options.message instanceof Error ? (options.message.stack || options.message.message) : String(options.message ?? ''));
+  let safeMsg = redactSecrets(rawText, knownSecrets).replace(/\r\n|\r|\n/g, ' ').trim();
+  if (safeMsg.length > maxLineChars) {
+    safeMsg = `${safeMsg.slice(0, maxLineChars)}...(truncated)`;
+  }
+
+  const tsIso = new Date(nowMs).toISOString();
+  let lineBuf = Buffer.from(`[${tsIso}] [${level}] ${safeMsg}\n`, 'utf8');
+  if (lineBuf.length > maxBytes) {
+    const prefix = Buffer.from(`[${tsIso}] [${level}] `, 'utf8');
+    const suffix = Buffer.from('\n', 'utf8');
+    const bodyBudget = Math.max(0, maxBytes - prefix.length - suffix.length);
+    const bodyBuf = sliceBufferUtf8Safe(Buffer.from(safeMsg, 'utf8'), bodyBudget);
+    lineBuf = Buffer.concat([prefix, bodyBuf, suffix]);
+  }
+
+  const dir = path.dirname(logPath);
+  fs.mkdirSync(dir, { recursive: true });
+
+  let existingSize = 0;
+  try {
+    const stat = fs.statSync(logPath);
+    if (stat.isFile()) {
+      existingSize = stat.size;
+    }
+  } catch {
+    existingSize = 0;
+  }
+
+  if (existingSize + lineBuf.length <= maxBytes) {
+    fs.appendFileSync(logPath, lineBuf);
+    return { written: true, rotated: false, size: existingSize + lineBuf.length };
+  }
+
+  const bannerBuf = Buffer.from(`[${tsIso}] [INFO] [log-rotated prevBytes=${existingSize}]\n`, 'utf8');
+  const includeBanner = bannerBuf.length + lineBuf.length <= maxBytes;
+  const headerBuf = includeBanner ? bannerBuf : Buffer.alloc(0);
+  const tailBudget = Math.max(0, Math.min(keepBytes, maxBytes - lineBuf.length - headerBuf.length));
+
+  let tailBuf = Buffer.alloc(0);
+  if (existingSize > 0 && tailBudget > 0) {
+    const readLen = Math.min(existingSize, tailBudget);
+    const startOffset = existingSize - readLen;
+    let fd = null;
+    try {
+      fd = fs.openSync(logPath, 'r');
+      const rawTail = Buffer.allocUnsafe(readLen);
+      const bytesRead = fs.readSync(fd, rawTail, 0, readLen, startOffset);
+      const sliced = rawTail.subarray(0, bytesRead);
+      if (startOffset === 0) {
+        tailBuf = sliced;
+      } else {
+        const nlIdx = sliced.indexOf(0x0a);
+        tailBuf = nlIdx !== -1 ? sliced.subarray(nlIdx + 1) : Buffer.alloc(0);
+      }
+    } catch {
+      tailBuf = Buffer.alloc(0);
+    } finally {
+      if (fd !== null) {
+        try {
+          fs.closeSync(fd);
+        } catch {
+          // 忽略关闭异常
+        }
+      }
+    }
+  }
+
+  const finalBuf = Buffer.concat([headerBuf, tailBuf, lineBuf]);
+  const tmpPath = `${logPath}.tmp.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
+  try {
+    fs.writeFileSync(tmpPath, finalBuf);
+    fs.renameSync(tmpPath, logPath);
+  } catch {
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch {
+      // 忽略临时文件清理异常
+    }
+    fs.writeFileSync(logPath, finalBuf);
+  }
+
+  return { written: true, rotated: true, size: finalBuf.length };
 }

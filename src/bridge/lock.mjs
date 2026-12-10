@@ -128,7 +128,11 @@ function tryCreateExclusiveLock(lockPath, token) {
     fs.writeFileSync(fd, payload, 'utf8');
     return true;
   } catch (err) {
-    if (err?.code === 'EEXIST') {
+    // Windows NTFS 下对刚被 unlink 且处于 delete-pending 状态的锁文件执行 'wx' 会瞬时抛出 EPERM/EBUSY
+    if (
+      err?.code === 'EEXIST'
+      || (process.platform === 'win32' && (err?.code === 'EPERM' || err?.code === 'EBUSY' || err?.code === 'EACCES'))
+    ) {
       return false;
     }
     throw err;
